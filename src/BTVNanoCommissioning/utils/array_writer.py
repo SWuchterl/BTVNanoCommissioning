@@ -208,7 +208,7 @@ arraySchema = {
     ],
 }
 
-# per-row constant "channel" (tree Channel: selection modifier -> code)
+# per-row constant "channel" (tree Channel: selection modifier -> code); 0 = not a 2D SF channel
 CHANNELS = {
     "DYM_2D": 1,
     "DYE_2D": 2,
@@ -408,17 +408,6 @@ def array_writer(
             for variation in sorted(weights.variations):
                 pruned_event[f"weight_{variation}"] = weights.weight(modifier=variation)
 
-    if (
-        not isRealData
-        and syst_mode in ("weights", "both", "union")
-        and getattr(processor_class, "isSyst", False) != False
-        and "LHEPdfWeight" in pruned_event.fields
-    ):
-        # 100 Hessian eigenvectors w_i/w_0 (normalisation: SumW pdfsumw_<i>)
-        r = pdf_hessian_ratios(pruned_event.LHEPdfWeight)
-        if r is not None:
-            pruned_event["pdfHessian"] = r.astype(np.float32)
-
     lite, no_rows = None, False
     if getattr(processor_class, "_union", None) is not None and not empty:
         # key and weight of every row of this pass (selMask, weightTotal_<shift>)
@@ -452,6 +441,19 @@ def array_writer(
                     **js,
                 )
         processor_class._union_seen.update(map(tuple, keys.tolist()))
+
+    # after the row cut: a shifted union pass needs it only for its new rows
+    if (
+        not isRealData
+        and not no_rows
+        and syst_mode in ("weights", "both", "union")
+        and getattr(processor_class, "isSyst", False) != False
+        and "LHEPdfWeight" in pruned_event.fields
+    ):
+        # 100 Hessian eigenvectors w_i/w_0 (normalisation: SumW pdfsumw_<i>)
+        r = pdf_hessian_ratios(pruned_event.LHEPdfWeight)
+        if r is not None:
+            pruned_event["pdfHessian"] = r.astype(np.float32)
 
     if not isRealData:
         xs_dict = {}

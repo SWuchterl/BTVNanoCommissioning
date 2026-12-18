@@ -261,15 +261,12 @@ def _load_SF_impl(year, campaign, selMod="default", syst=False):
                 e: f for e, f in conf["EGM"].items() if "ele" in e and "_json" not in e
             }
             _egm_cvmfs = _cvmfs_dir(campaign, "EGM")
+            _ovr = config[campaign]["default"].get("cvmfs_override", {})
             for _ele_file, _ele_map in {
                 "electron": "EGM",
                 "electronHlt": "EGM_HLT",
             }.items():
-                _ovr = config[campaign]["default"].get("cvmfs_override", {})
-                if _ele_map == "EGM_HLT" and "EGM_HLT" in _ovr:
-                    _egm_dir = _ovr["EGM_HLT"]
-                else:
-                    _egm_dir = _egm_cvmfs
+                _egm_dir = _ovr.get(_ele_map, _egm_cvmfs)
                 _ele_path = f"/cvmfs/cms-griddata.cern.ch/cat/metadata/EGM/{_egm_dir}/latest/{_ele_file}.json.gz"
                 if not os.path.exists(_ele_path):
                     _ele_path = f"src/BTVNanoCommissioning/data/EGM/{_egm_dir}/latest/{_ele_file}.json.gz"
@@ -1247,10 +1244,12 @@ def JME_shifts(
 
             # JES/JEC recipe for 2024 (slide 26)
             # https://indico.cern.ch/event/1602054/timetable/?view=standard_inline_minutes#12-jet-performance-in-run-3
-            # default 2024 and 2025: JME recipe (data L2L3Residual at max(MC-truth pT, 30));
-            # BTV_JEC_CLIP30=1: old mode (raw pT >= 30 for the full chain, data and MC; V6), 0: none
+            # campaign key "jec_clip": "jme" = JME recipe (data L2L3Residual at max(MC-truth pT, 30));
+            # "1" = old mode (raw pT >= 30 for the full chain, data and MC; V6); "0" or no key = none.
+            # Env BTV_JEC_CLIP30 overrides the key (tests only).
             _clip = os.environ.get(
-                "BTV_JEC_CLIP30", "jme" if str(year) in ("2024", "2025") else "0"
+                "BTV_JEC_CLIP30",
+                config.get(campaign, {}).get("default", {}).get("jec_clip", "0"),
             )
             if _clip == "1":
                 tmp_pt = copy.copy(JEC_input[2])
@@ -1277,7 +1276,7 @@ def JME_shifts(
                         JEC_input[run_idx] = np.clip(JEC_input[run_idx], lo, hi)
                         JEC_input_t1[run_idx] = np.clip(JEC_input_t1[run_idx], lo, hi)
 
-            # BTV_JEC_CLIP30=jme: JME recipe, only the data residual at max(MC-truth-corrected pT, 30)
+            # jec_clip "jme": JME recipe, only the data residual at max(MC-truth-corrected pT, 30)
             if _clip == "jme" and isRealData:
                 _jev = lambda v: jec_jme_clip(
                     correct_map["JME"], jecname, jet_algo, JECcorr, v

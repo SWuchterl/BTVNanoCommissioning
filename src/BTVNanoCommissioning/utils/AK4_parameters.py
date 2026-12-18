@@ -513,6 +513,7 @@ correction_config = {
     },
     "Summer24": {
         "default": {
+            "jec_clip": "jme",  # JEC clip mode, see correction.JME_shifts
             "DC": "Cert_Collisions2024_378981_386951_Golden.json",
             # 2024 analyses use eras C-I only (no 2024B)
             "LUM": "puWeights_CDEFGHI.json.gz",
@@ -639,6 +640,7 @@ correction_config = {
     },
     "Prompt25": {
         "default": {
+            "jec_clip": "jme",  # JEC clip mode, see correction.JME_shifts
             "DC": "Cert_Collisions2025_391658_398860_Golden.json",
             "LUM": "puWeights2025.json.gz",
             # Year-dependent JES regrouped uncertainties use the MC JEC campaign year,
@@ -783,6 +785,7 @@ correction_config["CustomSummer24UParTPaper"] = correction_config["Summer24"]
 correction_config["CustomSummer25"] = {
     **correction_config["Prompt25"],
     "default": {
+        "jec_clip": "jme",  # JEC clip mode, see correction.JME_shifts
         "DC": "Cert_Collisions2025_391658_398903_Golden.json",
         "LUM": "puWeights_2025pp_Golden_Summer24_25ns_69200ub.json.gz",
         "JME": {
