@@ -1,4 +1,5 @@
 import awkward as ak, numpy as np
+from BTVNanoCommissioning.utils.jet_study import add_jet_study, attach_lepton_shifts
 from coffea import processor
 
 from BTVNanoCommissioning.utils.correction import (
@@ -10,7 +11,7 @@ from BTVNanoCommissioning.utils.correction import (
 )
 from BTVNanoCommissioning.helpers.func import (
     accumulate_shifts,
-    update,
+    shift_events,
     dump_lumi,
     PFCand_link,
     SV_link_ragged,
@@ -21,7 +22,11 @@ from BTVNanoCommissioning.utils.histogramming.histogrammer import (
     histogrammer,
     histo_writer,
 )
-from BTVNanoCommissioning.utils.array_writer import array_writer
+from BTVNanoCommissioning.utils.array_writer import (
+    array_writer,
+    start_union,
+    flush_union,
+)
 from BTVNanoCommissioning.utils.selection import (
     HLT_helper,
     jet_id,
@@ -73,12 +78,20 @@ class NanoProcessor(processor.ProcessorABC):
             ttbar_reweights=self.ttbar_reweights,
             campaign=self._campaign,
         )
+        events["Jet", "nanoIdx"] = ak.local_index(events.Jet.pt)
         vetoed_events, shifts = common_shifts(self, events)
+        attach_lepton_shifts(shifts)
+        start_union(self, shifts)
+        self._pre = None
 
-        return accumulate_shifts(
-            self.process_shift(update(vetoed_events, collections), sumws, name)
+        out = accumulate_shifts(
+            self.process_shift(
+                shift_events(self, vetoed_events, collections), sumws, name
+            )
             for collections, name in shifts
         )
+        flush_union(self)
+        return out
 
     def process_shift(self, events, sumws, shift_name):
         dataset = events.metadata["dataset"]
@@ -147,6 +160,12 @@ class NanoProcessor(processor.ProcessorABC):
         # HLT
         req_trig = HLT_helper(events, triggers)
         req_metfilter = MET_filters(events, self._campaign)
+        if (
+            shift_name is None
+        ):  # shift-independent cuts: the shifted passes run on these events only
+            self._pre = ak.to_numpy(
+                ak.fill_none(req_lumi & req_trig & req_metfilter, False)
+            )
 
         # Muon cuts
         if "2D" in self.selMod and self._campaign in [
@@ -310,10 +329,11 @@ class NanoProcessor(processor.ProcessorABC):
                     events[event_level],
                     events,
                     None,
-                    ["nominal"],
+                    [shift_name or "nominal"],
                     dataset,
                     isRealData,
                     empty=True,
+                    sumws=sumws,
                 )
             return {dataset: output}
 
@@ -327,13 +347,9 @@ class NanoProcessor(processor.ProcessorABC):
 
         sel_jet = event_jet[event_level][:, 0]
 
-        sel_mu = ak.concatenate([sposmu, snegmu])
-        smu = ak.zip(
-            {
-                b: ak.Array(np.reshape(sel_mu[b].to_numpy(), (len(sposmu[b]), 2)))
-                for b in sposmu.fields
-            }
-        )
+        # one (positive, negative) lepton pair per event
+        sel_mu = ak.concatenate([sposmu[:, None], snegmu[:, None]], axis=1)
+        smu = ak.zip({b: sel_mu[b] for b in sposmu.fields})
 
         # Keep the structure of events and pruned the object size
         pruned_ev = events[event_level]
@@ -422,7 +438,13 @@ class NanoProcessor(processor.ProcessorABC):
         if not self.noHist:
             if "QG" not in self.selMod:
                 output = histo_writer(
-                    pruned_ev, output, weights, systematics, self.isSyst, self.SF_map
+                    pruned_ev,
+                    output,
+                    weights,
+                    systematics,
+                    self.isSyst,
+                    self.SF_map,
+                    only=None if shift_name is None else "sf2d_",
                 )
             else:
                 output = qg_writer(
@@ -460,6 +482,10 @@ class NanoProcessor(processor.ProcessorABC):
                     "Muon_sip3d",
                 ]
 
+            if "2D" in self.selMod:
+                add_jet_study(
+                    self, systematics[0], pruned_ev, [sposmu, snegmu], isRealData
+                )
             array_writer(
                 self,
                 pruned_ev,
@@ -469,6 +495,7 @@ class NanoProcessor(processor.ProcessorABC):
                 dataset,
                 isRealData,
                 schema="SLIM",  # doOnly=["SelJet","njet","PuppiMET"]
+                sumws=sumws,
                 perJet=("QG" not in self.selMod),
             )
 

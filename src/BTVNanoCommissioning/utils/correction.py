@@ -265,9 +265,14 @@ def _load_SF_impl(year, campaign, selMod="default", syst=False):
                 "electron": "EGM",
                 "electronHlt": "EGM_HLT",
             }.items():
-                _ele_path = f"/cvmfs/cms-griddata.cern.ch/cat/metadata/EGM/{_egm_cvmfs}/latest/{_ele_file}.json.gz"
+                _ovr = config[campaign]["default"].get("cvmfs_override", {})
+                if _ele_map == "EGM_HLT" and "EGM_HLT" in _ovr:
+                    _egm_dir = _ovr["EGM_HLT"]
+                else:
+                    _egm_dir = _egm_cvmfs
+                _ele_path = f"/cvmfs/cms-griddata.cern.ch/cat/metadata/EGM/{_egm_dir}/latest/{_ele_file}.json.gz"
                 if not os.path.exists(_ele_path):
-                    _ele_path = f"src/BTVNanoCommissioning/data/EGM/{_egm_cvmfs}/latest/{_ele_file}.json.gz"
+                    _ele_path = f"src/BTVNanoCommissioning/data/EGM/{_egm_dir}/latest/{_ele_file}.json.gz"
                 if os.path.exists(_ele_path):
                     correct_map[_ele_map] = correctionlib.CorrectionSet.from_file(
                         _ele_path
@@ -697,6 +702,19 @@ def get_corr_inputs(input_dict, corr_obj, jersyst="nom"):
     return input_values
 
 
+def jec_jme_clip(cset, jecname, jet_algo, compound, vals):
+    """data L1L2L3Res as the compound, but the L2L3Residual at max(MC-truth-corrected pT, 30)."""
+    x = dict(zip([i.name for i in compound.inputs], vals))
+    f = np.ones_like(np.asarray(x["JetPt"], dtype=float))
+    for lvl in ("L1FastJet", "L2Relative", "L3Absolute", "L2L3Residual"):
+        c = cset[f"{jecname}_{lvl}_{jet_algo}"]
+        pt = x["JetPt"] * f
+        if lvl == "L2L3Residual":
+            pt = np.maximum(pt, 30)
+        f = f * c.evaluate(*[pt if i.name == "JetPt" else x[i.name] for i in c.inputs])
+    return f
+
+
 _jersmear_path = (
     "/cvmfs/cms-griddata.cern.ch/cat/metadata/JME/JER-Smearing/latest/jer_smear.json.gz"
 )
@@ -924,6 +942,7 @@ def calc_T1_MET(
         "CustomSummer24",
         "CustomSummer24UParTPaper",
         "CustomSummer25",
+        "CustomWinter25",
         "Winter25",
         "Prompt25",
     ]:  # NanoAODv15
@@ -1091,7 +1110,9 @@ def JME_shifts(
                 jername = correct_map["JME_cfg"]["MC"].split(" ")[1] + "_MC"
 
             jecname = _resolve_jecname(correct_map, jecname)
-            jet_algo = _infer_jec_jet_algo(correct_map, jecname)
+            jet_algo = correct_map.get("JME_jet_algo") or _infer_jec_jet_algo(
+                correct_map, jecname
+            )
 
             ## store the original jet info
             nocorrjet = events.Jet
@@ -1206,7 +1227,7 @@ def JME_shifts(
             ## store the original met info (nocorrmet), raw met, nanoaod met
             ## Use MET object matching the JEC jet algorithm.
             if (
-                jet_algo == "AK4PFPuppi"
+                jet_algo.startswith("AK4PFPuppi")
                 and hasattr(events, "PuppiMET")
                 and hasattr(events, "RawPuppiMET")
             ):
@@ -1226,9 +1247,12 @@ def JME_shifts(
 
             # JES/JEC recipe for 2024 (slide 26)
             # https://indico.cern.ch/event/1602054/timetable/?view=standard_inline_minutes#12-jet-performance-in-run-3
-            # test hook: BTV_JEC_CLIP30=1/0 forces the pT >= 30 GeV evaluation on/off (unset = 2024 only)
-            _clip = os.environ.get("BTV_JEC_CLIP30")
-            if (year == "2024") if _clip is None else (_clip == "1"):
+            # default 2024 and 2025: JME recipe (data L2L3Residual at max(MC-truth pT, 30));
+            # BTV_JEC_CLIP30=1: old mode (raw pT >= 30 for the full chain, data and MC; V6), 0: none
+            _clip = os.environ.get(
+                "BTV_JEC_CLIP30", "jme" if str(year) in ("2024", "2025") else "0"
+            )
+            if _clip == "1":
                 tmp_pt = copy.copy(JEC_input[2])
                 tmp_pt = np.clip(tmp_pt, 30, None)
                 JEC_input[2] = tmp_pt
@@ -1253,11 +1277,18 @@ def JME_shifts(
                         JEC_input[run_idx] = np.clip(JEC_input[run_idx], lo, hi)
                         JEC_input_t1[run_idx] = np.clip(JEC_input_t1[run_idx], lo, hi)
 
-            JECflatCorrFactor = JECcorr.evaluate(*JEC_input)
+            # BTV_JEC_CLIP30=jme: JME recipe, only the data residual at max(MC-truth-corrected pT, 30)
+            if _clip == "jme" and isRealData:
+                _jev = lambda v: jec_jme_clip(
+                    correct_map["JME"], jecname, jet_algo, JECcorr, v
+                )
+            else:
+                _jev = lambda v: JECcorr.evaluate(*v)
+            JECflatCorrFactor = _jev(JEC_input)
             j["pt_JECnom"] = j["pt"] * JECflatCorrFactor
             j["mass_JECnom"] = j["mass"] * JECflatCorrFactor
 
-            JECflatCorrFactor_t1 = JECcorr.evaluate(*JEC_input_t1)
+            JECflatCorrFactor_t1 = _jev(JEC_input_t1)
             t1j["pt_JECnom"] = t1j["pt"] * JECflatCorrFactor_t1
 
             ## Compound L1L2L3Res at muon-subtracted raw pT (for Type-1 MET)
@@ -1275,7 +1306,7 @@ def JME_shifts(
                 if inp.name.replace("Jet", "").replace("Eta", "eta") == "eta"
             )
             JEC_input_t1_nomu[eta_idx_t1] = np.array(t1j["eta_noMuRaw"])
-            if year == "2024":
+            if _clip == "1":
                 JEC_input_t1_nomu[pt_idx_t1] = np.clip(
                     JEC_input_t1_nomu[pt_idx_t1], 30, None
                 )
@@ -1291,9 +1322,7 @@ def JME_shifts(
                         JEC_input_t1_nomu[run_idx] = np.clip(
                             JEC_input_t1_nomu[run_idx], lo, hi
                         )
-            t1j["pt_noMu_JEC"] = t1j["pt_noMuRaw"] * JECcorr.evaluate(
-                *JEC_input_t1_nomu
-            )
+            t1j["pt_noMu_JEC"] = t1j["pt_noMuRaw"] * _jev(JEC_input_t1_nomu)
 
             if isRealData:
                 ## Only JEC/JES applied to data, no JER
@@ -1980,6 +2009,7 @@ def EGM_shifts(shifts, correct_map, events, isRealData, systematic=False):
             "CustomSummer24",
             "CustomSummer24UParTPaper",
             "CustomSummer25",
+            "CustomWinter25",
             "Winter25",
             "Prompt25",
         ]
@@ -2623,15 +2653,16 @@ def eleSFs(ele, correct_map, weights, syst=True, isHLT=False):
         if not isHLT and "Trig" in sf:
             continue
         sf_type = sf[: sf.find(" ")]
+        # product over the electrons of the event (set once, not per electron)
+        sfs_alle, sfs_alle_up, sfs_alle_down = (
+            np.ones_like(allele[:, 0].pt),
+            np.ones_like(allele[:, 0].pt),
+            np.ones_like(allele[:, 0].pt),
+        )
         for nele in range(ak.num(allele.pt)[0]):
             ele = allele[:, nele]
             ele_etaSC = ak.fill_none(ele.eta + ele.deltaEtaSC, -2.5)
             masknone = ak.is_none(ele.pt)
-            sfs_alle, sfs_alle_up, sfs_alle_down = (
-                np.ones_like(allele[:, 0].pt),
-                np.ones_like(allele[:, 0].pt),
-                np.ones_like(allele[:, 0].pt),
-            )
 
             if "correctionlib" in str(type(correct_map["EGM"])):
                 ## reco SFs, split by pT
@@ -2756,7 +2787,10 @@ def eleSFs(ele, correct_map, weights, syst=True, isHLT=False):
                             sfs_down = np.where(masknone, 1.0, sfs_down)
 
                     else:
-                        if correct_map["campaign"] in ["Prompt25", "CustomSummer25"]:
+                        if correct_map["campaign"] in [
+                            "Prompt25",
+                            "CustomWinter25",
+                        ]:
                             sfs_low = np.ones_like(ele_pt_low)
                         else:
                             sfs_low = np.where(
@@ -2793,7 +2827,7 @@ def eleSFs(ele, correct_map, weights, syst=True, isHLT=False):
                         if syst:
                             if correct_map["campaign"] in [
                                 "Prompt25",
-                                "CustomSummer25",
+                                "CustomWinter25",
                             ]:
                                 sfs_up_low = np.ones_like(ele_pt_low)
                                 sfs_down_low = np.ones_like(ele_pt_low)
@@ -3043,6 +3077,7 @@ def muSFs(mu, correct_map, weights, syst=False, isHLT=False):
                         "CustomSummer24",
                         "CustomSummer24UParTPaper",
                         "CustomSummer25",
+                        "CustomWinter25",
                         "Winter25",
                         "Prompt25",
                     ]
@@ -3203,6 +3238,16 @@ _PDF_HESSIAN_SETS = {
 def _pdf_set(pdf_weights):
     doc = getattr(pdf_weights, "__doc__", "") or ""
     return next((k for k in _PDF_HESSIAN_SETS if k in doc), None)
+
+
+def pdf_hessian_ratios(pdf_weights):
+    """Hessian eigenvector weights w_i / w_0, i = 1..100, capped as alpha_S; None if
+    the set is not a known Hessian set. Stored in the trees only (pdfHessian)."""
+    if pdf_weights is None or _pdf_set(pdf_weights) is None:
+        return None
+    w = ak.to_numpy(pdf_weights).astype(np.float64)
+    ref = np.where(w[:, 0] != 0, w[:, 0], 1.0)
+    return _cap_lhe_ratio(w[:, 1:101] / ref[:, None])
 
 
 def add_pdf_weight(weights, pdf_weights, isSyst=False):
@@ -4629,7 +4674,8 @@ def generator_weights(
     # shape-only (scaleSumW). Restricted to the campaigns that asked for it.
     vpt_boson = None
     has_lhe_vpt = "LHE" in pruned_ev.fields and "Vpt" in pruned_ev.LHE.fields
-    if is_mc and campaign in VPT_EWK_CAMPAIGNS and has_lhe_vpt:
+    ewk = campaign in VPT_EWK_CAMPAIGNS or os.environ.get("BTV_VPT_EWK") == "1"
+    if is_mc and ewk and has_lhe_vpt:
         if dataset_name.startswith("Wto") and "Nu-" in dataset_name:
             vpt_boson = "W"
         elif dataset_name.startswith("DYto"):
@@ -4944,4 +4990,10 @@ def reweighting(events, isSyst, ttbar_reweights="none", campaign=None):
             sumws[f"sumw_{v}"] = float(
                 np.sum(np.asarray(gen.weight(v), dtype=np.float64))
             )
+        # PDF eigenvectors: for the trees only (not "sumw_": no histogram variation)
+        r = pdf_hessian_ratios(getattr(events, "LHEPdfWeight", None))
+        if r is not None:
+            w0 = np.asarray(gen.weight(), dtype=np.float64)
+            for i, s in enumerate(w0 @ r):
+                sumws[f"pdfsumw_{i + 1}"] = float(s)
     return sumws

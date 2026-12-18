@@ -75,6 +75,7 @@ from BTVNanoCommissioning.workflows.example import (
 
 ## object efficiencies (Z tag-and-probe, Z counting, jets in Z events)
 from BTVNanoCommissioning.workflows.obj_eff import NanoProcessor as ObjEffProcessor
+from BTVNanoCommissioning.workflows.zb_jets import NanoProcessor as ZBJetsProcessor
 
 ## SFl DY+Jets
 from BTVNanoCommissioning.workflows.DY_sfl import (
@@ -181,5 +182,6 @@ workflows["BTA_ttbar"] = BTA_ttbar_processor
 
 workflows["obj_eff_mu"] = partial(ObjEffProcessor, selectionModifier="M")
 workflows["obj_eff_e"] = partial(ObjEffProcessor, selectionModifier="E")
+workflows["zb_jets"] = ZBJetsProcessor
 
 __all__ = ["workflows"]

@@ -338,11 +338,14 @@ def config_parser(parser):
         "--array-systs",
         dest="array_systs",
         default="none",
-        choices=["none", "weights", "shifts", "both"],
+        choices=["none", "weights", "shifts", "both", "union"],
         help="How much systematic content --isArray trees carry. 'none' "
         "(default) writes the nominal shift only, with the central weight "
         "components. 'weights' adds one weight_<variation> branch per weight "
         "variation. 'shifts' also writes a tree per JES/JER shift, each under "
+        "its own directory. 'union': 'weights' plus ONE tree with the union of the "
+        "(event, jet) rows selected by any shift, filled from the nominal objects, "
+        "with a selMask bit per shift (tree ShiftBits maps bits to names). "
         "its own directory. 'both' does both -- the two are independent axes "
         "and are not crossed. Needs --isSyst set to something other than False "
         "for either to have content. Default: %(default)s",
@@ -530,8 +533,9 @@ if __name__ == "__main__":
             f"{outdirprefix}arrays_{args.workflow}_{sample_json.replace('.json', '')}"
         )
         coffeaoutput = f"{histoutdir}/hists_{args.workflow}_{sample_json.replace('.json', '')}.coffea"
-    if not args.noHist:
-        os.system(f"mkdir -p {histoutdir}")
+    # --noHist: no histograms are booked, but the small output (sums of weights) is
+    # still saved: it is the "job done" mark for condor and keeps the normalisation
+    os.system(f"mkdir -p {histoutdir}")
     # load dataset
     with open(args.samplejson) as f:
         sample_dict = json.load(f)
@@ -1295,8 +1299,6 @@ if __name__ == "__main__":
             for f in local_names:
                 shutil.rmtree(os.path.dirname(f))
     if not "lxplus" in args.executor:
-        if args.noHist == False:
-            save(output, coffeaoutput)
-    if args.noHist == False:
-        # print(output)
-        print(f"Saving output to {coffeaoutput}")
+        save(output, coffeaoutput)
+    # print(output)
+    print(f"Saving output to {coffeaoutput}")

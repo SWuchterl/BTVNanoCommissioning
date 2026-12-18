@@ -1,9 +1,15 @@
 from BTVNanoCommissioning.helpers.func import uproot_writeable
 from BTVNanoCommissioning.helpers.xsection import xsection
 from BTVNanoCommissioning.helpers.xsection_13TeV import xsection_13TeV
+from BTVNanoCommissioning.utils.correction import pdf_hessian_ratios
 import numpy as np
 import awkward as ak
 import os, uproot
+from BTVNanoCommissioning.utils.jet_study import (
+    JET_BRANCHES,
+    EVENT_BRANCHES,
+    add_jet_study,
+)
 
 # b/c-tag SF names weight_manager() (correction.py) may add via btagSFs(); only one
 # is active at a time there, kept as a list so ftagWeight resolves to whichever is.
@@ -106,6 +112,14 @@ arraySchema = {
         "SelJet_btagUParTAK4BvC",
         "SelJet_btagNoPIDParTAK4HFvLF",
         "SelJet_btagNoPIDParTAK4BvC",
+        # NoPIDParT class probabilities, for categories beyond (HFvLF, BvC), e.g. bb/HFS, cc/HFS
+        "SelJet_btagNoPIDParTAK4probb",
+        "SelJet_btagNoPIDParTAK4probbb",
+        "SelJet_btagNoPIDParTAK4probc",
+        "SelJet_btagNoPIDParTAK4probcc",
+        "SelJet_btagNoPIDParTAK4probud",
+        "SelJet_btagNoPIDParTAK4probs",
+        "SelJet_btagNoPIDParTAK4probg",
         "SelJet_btagUParTAK4NoAdvHFvLF",
         "SelJet_btagUParTAK4NoAdvBvC",
         "SelJet_btagUParTAK4NoAdvB",
@@ -170,6 +184,11 @@ arraySchema = {
         "SelJet_btagUParTAK4BvC",
         "SelJet_btagNoPIDParTAK4HFvLF",
         "SelJet_btagNoPIDParTAK4BvC",
+        # NoPIDParT class probabilities (t3bbcc category), as in SLIM
+        *[
+            f"SelJet_btagNoPIDParTAK4prob{k}"
+            for k in ("b", "bb", "c", "cc", "ud", "s", "g")
+        ],
         "SelJet_fineFlav",  # fine MC flavour (selection.fineflav); MC only
         "TagJet_pt",
         "TagJet_eta",
@@ -189,6 +208,25 @@ arraySchema = {
     ],
 }
 
+# per-row constant "channel" (tree Channel: selection modifier -> code)
+CHANNELS = {
+    "DYM_2D": 1,
+    "DYE_2D": 2,
+    "semittM_2D": 3,
+    "semittE_2D": 4,
+    "ttdilep_sf_2D": 5,
+    "WcM_2D": 6,
+    "WcE_2D": 7,
+}
+
+for _s in ("SLIM", "SLIM_DIJET"):
+    arraySchema[_s] = (
+        arraySchema[_s]
+        + EVENT_BRANCHES
+        + ["nbjet", "ncjet", "weightTotal", "channel", "year", "pdfHessian"]
+        + [f"SelJet_{b}" for b in JET_BRANCHES]
+    )
+
 
 def _write_tree(fout, name, data):
     """Write a dict of arrays as a TTree.
@@ -200,6 +238,11 @@ def _write_tree(fout, name, data):
     file viewers fail on it too. mktree()+extend() keeps the TTree format.
     """
     data = {k: ak.Array(v) for k, v in data.items()}
+    # weight variations only; genWeight, central weights and TotalEventWeight stay float64
+    data = {
+        k: ak.values_astype(v, np.float32) if k.startswith("weight_") else v
+        for k, v in data.items()
+    }
     tree = fout.mktree(name, {k: ak.type(v) for k, v in data.items()})
     tree.extend(data)
 
@@ -234,6 +277,12 @@ def _flatten_to_perjet(ev, ref_collection):
 
     out = {}
     for name, arr in ev.items():
+        if arr.ndim == 2 and ak.to_layout(arr).purelist_isregular:
+            # fixed size per event (pdfHessian): one copy per jet
+            out[name] = ak.Array(
+                np.repeat(ak.to_numpy(arr), ak.to_numpy(ref_counts), axis=0)
+            )
+            continue
         try:
             arr_counts = ak.num(arr, axis=1)
         except ValueError:
@@ -299,6 +348,7 @@ def array_writer(
     empty=False,
     perJet=False,  # write one row per jet instead of one row per event
     perJet_collection="SelJet",  # jet collection used to determine jets/event
+    sumws=None,  # correction.reweighting sums over all events of the chunk
 ):
     # How much systematic content the trees carry, from runner.py --array-systs
     # (set on the processor instance; absent for anything constructing a
@@ -312,17 +362,30 @@ def array_writer(
     # "both" gives shifted trees plus one set of varied weights, not their
     # product.
     syst_mode = getattr(processor_class, "arraySysts", "none")
-    if systname[0] != "nominal" and syst_mode not in ("shifts", "both"):
+    if systname[0] != "nominal" and syst_mode not in ("shifts", "both", "union"):
         return
+    selmod = getattr(processor_class, "selMod", None)
+    pruned_event["channel"] = np.full(
+        len(pruned_event), CHANNELS.get(selmod, 0), np.int8
+    )
+    pruned_event["year"] = np.full(
+        len(pruned_event), int(str(getattr(processor_class, "_year", 0))[:4]), np.int16
+    )
 
     if weights is not None:
-        added = set(weights.weightStatistics.keys())
+        added = sorted(
+            weights.weightStatistics.keys()
+        )  # fixed product order: reproducible bits
 
         def _partial(names):
             names = [n for n in names if n in added]
             if not names:
                 return np.ones(len(pruned_event))
-            return weights.partial_weight(include=names)
+            # product in a fixed order (partial_weight multiplies in set order: last-bit noise)
+            out = weights.partial_weight(include=names[:1])
+            for n in names[1:]:
+                out = out * weights.partial_weight(include=[n])
+            return out
 
         pruned_event["genWeight"] = _partial(["genweight"])
         pruned_event["ttbar_weight"] = _partial(["ttbar_weight"])
@@ -332,15 +395,63 @@ def array_writer(
         pruned_event["ftagWeight"] = _partial(_FTAG_SF_NAMES)
         pruned_event["nloWeight"] = _partial(["nlo_vjet"])  # ML (PRISM) factor
         pruned_event["stitchWeight"] = _partial(["vjets_stitch"])
+        # full nominal weight: also the factors without a component branch above
+        # (b/c fragmentation+decay central, V pT EW k-factor, ...)
+        pruned_event["weightTotal"] = weights.weight()
 
         # Varied total weights, one branch per variation. Only on the nominal
         # shift: a JES-shifted tree's weight variations are the same set, and
         # writing them there would store the cross product for no gain. The
         # "weight" substring is what gets these picked up by the out_branch
         # selection below, so the prefix is load-bearing -- do not rename.
-        if syst_mode in ("weights", "both") and systname[0] == "nominal":
+        if syst_mode in ("weights", "both", "union") and systname[0] == "nominal":
             for variation in sorted(weights.variations):
                 pruned_event[f"weight_{variation}"] = weights.weight(modifier=variation)
+
+    if (
+        not isRealData
+        and syst_mode in ("weights", "both", "union")
+        and getattr(processor_class, "isSyst", False) != False
+        and "LHEPdfWeight" in pruned_event.fields
+    ):
+        # 100 Hessian eigenvectors w_i/w_0 (normalisation: SumW pdfsumw_<i>)
+        r = pdf_hessian_ratios(pruned_event.LHEPdfWeight)
+        if r is not None:
+            pruned_event["pdfHessian"] = r.astype(np.float32)
+
+    lite, no_rows = None, False
+    if getattr(processor_class, "_union", None) is not None and not empty:
+        # key and weight of every row of this pass (selMask, weightTotal_<shift>)
+        keys, counts = _row_keys(pruned_event)
+        w = (
+            pruned_event["weightTotal"]
+            if "weightTotal" in pruned_event.fields
+            else None
+        )
+        lite = (keys, None if w is None else np.repeat(ak.to_numpy(w), counts))
+        js, processor_class._js_args = getattr(processor_class, "_js_args", None), None
+        if js is not None:
+            # shifted pass: full rows only for the events with a row no earlier pass has
+            seen = processor_class._union_seen
+            new = np.fromiter(
+                (k not in seen for k in map(tuple, keys.tolist())), bool, len(keys)
+            )
+            evnew = np.zeros(len(counts), bool)
+            np.logical_or.at(evnew, np.repeat(np.arange(len(counts)), counts), new)
+            no_rows = not evnew.any()
+            if not no_rows:
+                js["leptons"] = [l[evnew] for l in js["leptons"]]
+                for k in ("muons", "electrons", "met"):
+                    if js[k] is not None:
+                        js[k] = js[k][evnew]
+                pruned_event = add_jet_study(
+                    processor_class,
+                    systname[0],
+                    pruned_event[evnew],
+                    deferred=True,
+                    **js,
+                )
+        processor_class._union_seen.update(map(tuple, keys.tolist()))
 
     if not isRealData:
         xs_dict = {}
@@ -357,7 +468,6 @@ def array_writer(
             )
 
     if empty:
-        print("WARNING: No events selected. Writing blank file.")
         out_branch = []
     elif doOnly is not None:
         if "weight" not in doOnly:
@@ -367,6 +477,18 @@ def array_writer(
             out_branch = np.append(out_branch, othersMC)
     elif schema is not None:
         netout = arraySchema[schema] + [b for b in pruned_event.fields if "weight" in b]
+        # JES/JER/UES-varied MET and jet pT (jet_study); the source list depends on the campaign
+        netout += [
+            b
+            for b in pruned_event.fields
+            if b.startswith(("metPt_", "lep1Pt_", "lep2Pt_"))
+        ]
+        if "SelJet" in pruned_event.fields:
+            netout += [
+                f"SelJet_{f}"
+                for f in pruned_event["SelJet"].fields
+                if f.startswith(("pt_JES", "pt_JER"))
+            ]
         out_branch = np.array(netout)
         # uproot_writeable (helpers/func.py) matches sub-field names by substring,
         # so an untrimmed SelJet record leaks related NanoAOD fields even for an
@@ -416,30 +538,158 @@ def array_writer(
             out_branch = np.append(out_branch, ["xSecWeight"])
 
     # Write to root files
-    print("Branches to write:", out_branch)
     outdir = f"{out_dir_base}{processor_class.name}/{systname[0]}/{dataset}/"
-    os.makedirs(outdir, exist_ok=True)
 
-    with uproot.recreate(
-        f"{outdir}/{nano_event.metadata['filename'].split('/')[-1].replace('.root','')}_{int(nano_event.metadata['entrystop']/processor_class.chunksize)}.root"
-    ) as fout:
-        if not empty:
-            events_out = uproot_writeable(pruned_event, include=out_branch)
-            if perJet:
-                events_out = _flatten_to_perjet(events_out, perJet_collection)
-            _write_tree(fout, "Events", events_out)
-        _write_tree(
-            fout,
-            "TotalEventCount",
+    fname = f"{outdir}/{nano_event.metadata['filename'].split('/')[-1].replace('.root','')}_{int(nano_event.metadata['entrystop']/processor_class.chunksize)}.root"
+    events_out = None
+    if not empty and not no_rows:
+        events_out = uproot_writeable(pruned_event, include=out_branch)
+        if perJet:
+            events_out = _flatten_to_perjet(events_out, perJet_collection)
+    aux = {
+        "TotalEventCount": {
+            "TotalEventCount": [
+                nano_event.metadata["entrystop"] - nano_event.metadata["entrystart"]
+            ]
+        }
+    }
+    if not isRealData:
+        aux["TotalEventWeight"] = {"TotalEventWeight": [ak.sum(nano_event.genWeight)]}
+    if not isRealData and sumws:
+        # sumw / sumw_<variation>: normalisation of the theory variations
+        # (the same sums the .coffea output holds), so trees work without it
+        aux["SumW"] = {k: [float(v)] for k, v in sumws.items()}
+    aux["Channel"] = {str(selmod): [CHANNELS.get(selmod, 0)]}
+    if getattr(processor_class, "_union", None) is not None:
+        processor_class._union.append(
             {
-                "TotalEventCount": [
-                    nano_event.metadata["entrystop"] - nano_event.metadata["entrystart"]
-                ]
-            },
+                "name": systname[0],
+                "rows": events_out,
+                "lite": lite,
+                "file": fname,
+                "aux": aux,
+            }
         )
-        if not isRealData:
-            _write_tree(
-                fout,
-                "TotalEventWeight",
-                {"TotalEventWeight": [ak.sum(nano_event.genWeight)]},
-            )
+        return
+    _write_file(fname, events_out, aux)
+
+
+def _write_file(fname, events_out, aux):
+    os.makedirs(os.path.dirname(fname), exist_ok=True)
+    with uproot.recreate(fname, compression=uproot.ZSTD(5)) as fout:
+        if events_out is not None:
+            _write_tree(fout, "Events", events_out)
+        for name, data in aux.items():
+            _write_tree(fout, name, data)
+
+
+def _row_keys(ev):
+    """(run, lumi, event, SelJet sortIdx) per row, and the rows per event"""
+    idx = ev["SelJet"].sortIdx
+    if idx.ndim == 1:
+        counts, flat = np.ones(len(idx), np.int64), ak.to_numpy(idx)
+    else:
+        counts, flat = ak.to_numpy(ak.num(idx)), ak.to_numpy(ak.flatten(idx))
+    rep = lambda x: np.repeat(ak.to_numpy(x).astype(np.int64), counts)
+    cols = [rep(ev.run), rep(ev.luminosityBlock), rep(ev.event), flat.astype(np.int64)]
+    return np.stack(cols, 1), counts
+
+
+def start_union(proc, shifts):
+    """--array-systs union, called after common_shifts. Every shifted jet
+    collection keeps the pT order of the nominal one (JME_shifts sorts only the
+    nominal jets), so the local index `sortIdx` identifies a jet in all passes;
+    leptons get their index in the nominal collection. Every pass also gets the
+    nominal objects (JetNom, METNom, MuonNom, ElectronNom), from which
+    add_jet_study fills the rows. array_writer then keeps the rows of each pass
+    in proc._union instead of writing them, and flush_union writes one tree."""
+    proc._union = None
+    if getattr(proc, "arraySysts", "none") != "union" or not proc.isArray:
+        return
+    proc._union, proc._union_seen = [], set()
+    for c, _ in shifts:
+        c["Jet"] = ak.with_field(c["Jet"], ak.local_index(c["Jet"].pt), "sortIdx")
+        for k, f in (("Muon", "nomMuIdx"), ("Electron", "nomElIdx")):
+            c[k] = ak.with_field(c[k], ak.local_index(c[k].pt), f)
+    nom = dict(shifts[0][0])
+    for c, _ in shifts:
+        c.update(
+            JetNom=nom["Jet"],
+            METNom=nom["MET"],
+            MuonNom=nom["Muon"],
+            ElectronNom=nom["Electron"],
+        )
+
+
+def flush_union(proc):
+    """Write the union of the (event, jet) rows of all passes as one tree.
+    A row is taken from the first pass (nominal first) that selects it; its
+    selMask has bit k set if pass k selects the jet (tree ShiftBits: name -> k).
+    Jet, MET and lepton branches hold nominal values in every pass (add_jet_study),
+    the shifted ones are the pt_<shift>/metPt_<shift>/lep*Pt_<shift> branches.
+    Workflow-specific event variables (njet, nbjet, ptave, TagJet_pt, ...) of a
+    row that the nominal selection rejects are those of its first pass.
+    weight_<variation> exist for the nominal selection only (0 elsewhere);
+    weightTotal_<shift> is added where a pass changes the event weight."""
+    store, proc._union = proc._union, None
+    if store is None:
+        return
+    assert store[0]["name"] == "nominal" and len(store) <= 64, [
+        s["name"] for s in store
+    ]
+    keyb = ("run", "luminosityBlock", "event", "SelJet_sortIdx")
+    # lite: (keys, weightTotal) of all rows of a pass; rows: the full rows, which a
+    # shifted pass builds only for the events with a row no earlier pass has
+    lite = [(i, s["lite"]) for i, s in enumerate(store) if s.get("lite") is not None]
+    lite = [(i, l) for i, l in lite if len(l[0])]
+    passes = [(i, s["rows"]) for i, s in enumerate(store) if s["rows"]]
+    passes = [(i, r) for i, r in passes if len(r["event"])]
+    if not passes:
+        _write_file(store[0]["file"], None, store[0]["aux"])
+        return
+    KL = np.concatenate([l[0] for _, l in lite])
+    srcL = np.concatenate([np.full(len(l[0]), i) for i, l in lite])
+    offL = np.cumsum([0] + [len(l[0]) for _, l in lite])
+    uniq, inv = np.unique(KL, axis=0, return_inverse=True)
+    inv = inv.ravel()
+    sel = np.zeros(len(uniq), np.uint64)
+    np.bitwise_or.at(sel, inv, np.left_shift(np.uint64(1), srcL.astype(np.uint64)))
+
+    K = np.concatenate(
+        [
+            np.stack([ak.to_numpy(r[b]).astype(np.int64) for b in keyb], 1)
+            for _, r in passes
+        ]
+    )
+    src = np.concatenate([np.full(len(r["event"]), i) for i, r in passes])
+    off = np.cumsum([0] + [len(r["event"]) for _, r in passes])
+    uniqF, first = np.unique(K, axis=0, return_index=True)
+    assert np.array_equal(uniq, uniqF), "union: rows and row keys differ"
+
+    # rows in key order (events contiguous, jets in nominal pT order), each from its first pass
+    names = list(dict.fromkeys(k for _, r in passes for k in r))
+    owner = src[first]
+    parts = {k: [] for k in names}
+    pos = []
+    for j, (i, r) in enumerate(passes):
+        u = np.flatnonzero(owner == i)
+        loc = first[u] - off[j]
+        pos.append(u)
+        for k in names:
+            parts[k].append(r[k][loc] if k in r else ak.Array(np.zeros(len(loc))))
+    order = np.argsort(np.concatenate(pos))
+    out = {k: ak.concatenate(v)[order] for k, v in parts.items()}
+    out["selMask"] = sel
+
+    w0 = ak.to_numpy(out["weightTotal"]) if "weightTotal" in out else None
+    for j, (i, (_, w)) in enumerate(lite):
+        if i == 0 or w0 is None or w is None:
+            continue
+        u = inv[offL[j] : offL[j + 1]]
+        if not np.allclose(w, w0[u], rtol=1e-7, atol=0):
+            col = w0.copy()
+            col[u] = w
+            out[f"weightTotal_{store[i]['name']}"] = col
+    aux = dict(store[0]["aux"])
+    aux["ShiftBits"] = {s["name"]: [i] for i, s in enumerate(store)}
+    _write_file(store[0]["file"], out, aux)

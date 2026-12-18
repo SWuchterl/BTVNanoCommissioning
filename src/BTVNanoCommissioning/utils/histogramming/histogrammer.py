@@ -26,6 +26,22 @@ class _FillRecorder:
         self.calls.append((self.name, self.hist, args, kwargs))
 
 
+class _NoFill:
+    def fill(self, *args, **kwargs):
+        pass
+
+
+_NOFILL = _NoFill()
+
+
+def only_prefix(output, prefix):
+    """output with the histograms not named prefix* replaced by a no-op filler
+    (None: all). Same keys, so fill code that reads output[name] still works."""
+    if prefix is None:
+        return output
+    return {k: (h if k.startswith(prefix) else _NOFILL) for k, h in output.items()}
+
+
 def _to_numpy(x):
     if isinstance(x, ak.Array):
         try:
@@ -55,7 +71,10 @@ def replay_fills(output, fill_all, systematics, weight_for, n_events, skip=None)
     only if fill_all uses the weight just for indexing/masking/broadcasting."""
     calls = []
     fill_all(
-        {k: _FillRecorder(k, h, calls) for k, h in output.items()},
+        {
+            k: (h if h is _NOFILL else _FillRecorder(k, h, calls))
+            for k, h in output.items()
+        },
         np.arange(n_events, dtype=np.float64),
         SYST_TOKEN,
     )
@@ -202,12 +221,12 @@ def histogrammer(
     return _hist_dict
 
 
-def histo_writer(pruned_ev, output, weights, systematics, isSyst, SF_map):
-    return histo_writter(pruned_ev, output, weights, systematics, isSyst, SF_map)
+def histo_writer(pruned_ev, output, weights, systematics, isSyst, SF_map, only=None):
+    return histo_writter(pruned_ev, output, weights, systematics, isSyst, SF_map, only)
 
 
 # Filled common histogram
-def histo_writter(pruned_ev, output, weights, systematics, isSyst, SF_map):
+def histo_writter(pruned_ev, output, weights, systematics, isSyst, SF_map, only=None):
     """
     Write histograms to the output dictionary based on pruned events and other parameters.
 
@@ -243,6 +262,8 @@ def histo_writter(pruned_ev, output, weights, systematics, isSyst, SF_map):
         if "jet1" in key:  # Because 0-indexing
             found2jets = True
     nj = 4 if found4jets else 3 if found3jets else 2 if found2jets else 1
+    # only: fill just the histograms with this name prefix (nj still from all booked ones)
+    fill_out = only_prefix(output, only)
     if nj != 1:
         pruned_ev["SelJet"] = pruned_ev.SelJet[:, :nj]
     if "var" in str(ak.type(pruned_ev.SelJet.pt)) and nj == 1:
@@ -847,10 +868,10 @@ def histo_writter(pruned_ev, output, weights, systematics, isSyst, SF_map):
     if "MuonJet" in pruned_ev.fields:
         # the btag branch sets nj = 1 for all later histograms and variations: keep the plain loop
         for syst in systs:
-            _fill_all(output, weight_for(syst), syst)
+            _fill_all(fill_out, weight_for(syst), syst)
     else:
         replay_fills(
-            output,
+            fill_out,
             _fill_all,
             systs,
             weight_for,

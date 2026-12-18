@@ -229,7 +229,7 @@ def get_main_parser():
         "--array-systs",
         dest="array_systs",
         default="none",
-        choices=["none", "weights", "shifts", "both"],
+        choices=["none", "weights", "shifts", "both", "union"],
         help="Forwarded to runner.py --array-systs: how much systematic "
         "content the --isArray trees carry. Default: %(default)s",
     )
@@ -419,7 +419,9 @@ if __name__ == "__main__":
             }
             counter += 1
 
-    if configs:  # {job: {config index: {dataset: files}}}, split on the union of the files
+    if (
+        configs
+    ):  # {job: {config index: {dataset: files}}}, split on the union of the files
         union = {}
         for i, c in enumerate(configs):
             for ds, fl in json.load(open(c["json"])).items():
@@ -447,12 +449,16 @@ if __name__ == "__main__":
     for k in sorted({shard(n) for n in range(counter)}, key=str):
         d = job_dir if k is None else os.path.join(job_dir, "split", str(k))
         os.makedirs(d, exist_ok=True)
+        if k is not None:  # logs per shard: one AFS directory holds only ~25k files
+            os.makedirs(os.path.join(job_dir, "log", str(k)), exist_ok=True)
         with open(os.path.join(d, "split_samples.json"), "w") as json_file:
             part = {n: j for n, j in split_sample_dict.items() if shard(n) == k}
             json.dump(part, json_file, indent=None if configs else 4)
     ## store the jobnum list (0..jobnum-1), with the shard number for --configs
     with open(os.path.join(job_dir, "jobnum_list.txt"), "w") as f:
-        f.write("\n".join(f"{i} {shard(i)}" if configs else str(i) for i in range(counter)))
+        f.write(
+            "\n".join(f"{i} {shard(i)}" if configs else str(i) for i in range(counter))
+        )
 
     ## Stage the two big sandbox inputs (tarball + split json) to EOS so
     ## condor's xrootd plugin pulls them on the worker. Previously these were
@@ -467,7 +473,14 @@ if __name__ == "__main__":
         host, path = f"{sandbox_url}/{args.jobName}"[len("root://") :].split("/", 1)
         subprocess.run(["xrdfs", f"root://{host}", "mkdir", "-p", path], check=True)
         subprocess.run(
-            ["xrdcp", "-f", "-r", "-s", os.path.join(job_dir, "split"), f"{sandbox_url}/{args.jobName}"],
+            [
+                "xrdcp",
+                "-f",
+                "-r",
+                "-s",
+                os.path.join(job_dir, "split"),
+                f"{sandbox_url}/{args.jobName}",
+            ],
             check=True,
         )
     else:
@@ -481,6 +494,8 @@ if __name__ == "__main__":
             f"{sandbox_url}/BTVNanoCommissioning.tar.gz",
         )
 
+    _mb = lambda m: int(float(m[:-2]) * (1024 if m.upper().endswith("GB") else 1))
+
     ## store the jdl file
     max_retries = 10
     jdl_template = """Universe   = vanilla
@@ -490,7 +505,8 @@ Executable = {executable}
 Arguments = $(JOBNUM) $(request_cpus)
 
 request_cpus   = {nCPU}
-request_memory = {request_memory}
+# raised to 1.5x the measured use after a memory hold (periodic_release re-runs it)
+request_memory = ifThenElse(MemoryUsage =!= undefined, max({{{request_memory}, 3 * MemoryUsage / 2}}), {request_memory})
 {request_disk}
 use_x509userproxy = true
 
@@ -498,8 +514,8 @@ use_x509userproxy = true
 {accounting_group}
 
 Log        = {log_dir}/job.log_$(Cluster)
-Output     = {log_dir}/job.out_$(Cluster)-$(Process)
-Error      = {log_dir}/job.err_$(Cluster)-$(Process)
+Output     = {log_dir}{log_sub}/job.out_$(Cluster)-$(Process)
+Error      = {log_dir}{log_sub}/job.err_$(Cluster)-$(Process)
 
 max_retries             = {max_retries}
 # Only release a held job (e.g. after a transient output-transfer failure) a
@@ -518,7 +534,7 @@ Queue {queue_vars} from {jobnum_file}
         executable=f"{base_dir}/condor/execute.sh",
         jobqueue=args.jobqueue,
         max_retries=max_retries,
-        request_memory=args.memory if args.memory else f"{args.nCPU * 3}GB",
+        request_memory=_mb(args.memory if args.memory else f"{args.nCPU * 3}GB"),
         request_disk=f"request_disk   = {args.disk}" if args.disk else "",
         accounting_group=(
             f'+AccountingGroup = "{args.accountingGroup}"'
@@ -526,6 +542,7 @@ Queue {queue_vars} from {jobnum_file}
             else ""
         ),
         log_dir=f"{base_dir}/{job_dir}/log",
+        log_sub="/$(SHARD)" if configs else "",
         transfer_input_files=f"{base_dir}/{job_dir}/arguments.json,{base_dir}/{job_dir}/jobnum_list.txt,{split_url}{'/$(SHARD)' if configs else ''}/split_samples.json"
         + ("" if args.remoteRepo else f",{sandbox_url}/BTVNanoCommissioning.tar.gz"),
         nCPU=args.nCPU,

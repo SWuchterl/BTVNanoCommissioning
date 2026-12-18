@@ -1,6 +1,7 @@
 import itertools
 
 import awkward as ak, numpy as np
+from BTVNanoCommissioning.utils.jet_study import add_jet_study, attach_lepton_shifts
 from coffea import processor
 from coffea.nanoevents.methods import nanoaod
 
@@ -13,7 +14,7 @@ from BTVNanoCommissioning.utils.correction import (
 )
 from BTVNanoCommissioning.helpers.func import (
     accumulate_shifts,
-    update,
+    shift_events,
     dump_lumi,
     PFCand_link,
     SV_link,
@@ -21,13 +22,18 @@ from BTVNanoCommissioning.helpers.func import (
 )
 from BTVNanoCommissioning.helpers.update_branch import missing_branch
 from BTVNanoCommissioning.utils.histogramming.histogrammer import (
+    only_prefix,
     histogrammer,
     replay_fills,
 )
 from BTVNanoCommissioning.utils.histogramming.histograms.sf2d import (
     SCHEMES as SF2D_SCHEMES,
 )
-from BTVNanoCommissioning.utils.array_writer import array_writer
+from BTVNanoCommissioning.utils.array_writer import (
+    array_writer,
+    start_union,
+    flush_union,
+)
 from BTVNanoCommissioning.utils.selection import (
     HLT_helper,
     jet_id,
@@ -80,12 +86,20 @@ class NanoProcessor(processor.ProcessorABC):
             ttbar_reweights=self.ttbar_reweights,
             campaign=self._campaign,
         )
+        events["Jet", "nanoIdx"] = ak.local_index(events.Jet.pt)
         vetoed_events, shifts = common_shifts(self, events)
+        attach_lepton_shifts(shifts)
+        start_union(self, shifts)
+        self._pre = None
 
-        return accumulate_shifts(
-            self.process_shift(update(vetoed_events, collections), sumws, name)
+        out = accumulate_shifts(
+            self.process_shift(
+                shift_events(self, vetoed_events, collections), sumws, name
+            )
             for collections, name in shifts
         )
+        flush_union(self)
+        return out
 
     def process_shift(self, events, sumws, shift_name):
         dataset = events.metadata["dataset"]
@@ -387,15 +401,21 @@ class NanoProcessor(processor.ProcessorABC):
 
         MET = ak.zip(
             {
-                "pt": events.PuppiMET.pt,
-                "eta": ak.zeros_like(events.PuppiMET.pt),
-                "phi": events.PuppiMET.phi,
-                "mass": ak.zeros_like(events.PuppiMET.pt),
+                "pt": events.MET.pt,
+                "eta": ak.zeros_like(events.MET.pt),
+                "phi": events.MET.phi,
+                "mass": ak.zeros_like(events.MET.pt),
             },
             with_name="PtEtaPhiMLorentzVector",
         )
 
         req_metfilter = MET_filters(events, self._campaign)
+        if (
+            shift_name is None
+        ):  # shift-independent cuts: the shifted passes run on these events only
+            self._pre = ak.to_numpy(
+                ak.fill_none(req_lumi & req_trig & req_metfilter, False)
+            )
         event_jet_0 = ak.pad_none(event_jet, 1, axis=1)
         event_jet_0 = event_jet_0[:, 0]
         # leading soft muon inside the selected jet (c purity of OS-SS ~78 % -> ~92 %)
@@ -486,10 +506,11 @@ class NanoProcessor(processor.ProcessorABC):
                     events[event_level],
                     events,
                     None,
-                    ["nominal"],
+                    [shift_name or "nominal"],
                     dataset,
                     isRealData,
                     empty=True,
+                    sumws=sumws,
                 )
             return {dataset: output}
 
@@ -875,7 +896,9 @@ class NanoProcessor(processor.ProcessorABC):
                     lambda s: not (self.isSyst == False and s != "nominal"), systematics
                 )
             )
-            replay_fills(output, fill_all, systs, weight_for, len(weights.weight()))
+            # shifted passes: the fit templates only
+            fill_out = only_prefix(output, None if shift_name is None else "sf2d_")
+            replay_fills(fill_out, fill_all, systs, weight_for, len(weights.weight()))
 
         #######################
         #  Create root files  #
@@ -890,6 +913,7 @@ class NanoProcessor(processor.ProcessorABC):
             pruned_ev["SelJet", "jetIdx"] = ak.zeros_like(
                 pruned_ev.SelJet.pt, dtype=np.int64
             )
+            add_jet_study(self, systematics[0], pruned_ev, [shmu], isRealData)
             array_writer(
                 self,
                 pruned_ev,
@@ -899,6 +923,7 @@ class NanoProcessor(processor.ProcessorABC):
                 dataset,
                 isRealData,
                 schema="SLIM",
+                sumws=sumws,
             )
 
         return {dataset: output}

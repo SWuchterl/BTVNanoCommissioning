@@ -149,7 +149,7 @@ def get_main_parser():
         "--array-systs",
         dest="array_systs",
         default="none",
-        choices=["none", "weights", "shifts", "both"],
+        choices=["none", "weights", "shifts", "both", "union"],
         help="Forwarded to runner.py --array-systs: how much systematic "
         "content the --isArray trees carry. Default: %(default)s",
     )

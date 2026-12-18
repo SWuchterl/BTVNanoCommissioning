@@ -15,6 +15,7 @@ _CAMPAIGN_ALIASES = {
     "CustomSummer24": "Summer24",
     "CustomSummer24UParTPaper": "Summer24",
     "CustomSummer25": "Prompt25",
+    "CustomWinter25": "Prompt25",
 }
 
 
@@ -68,6 +69,15 @@ def update(events, collections):
     for name, value in collections.items():
         out = ak.with_field(out, value, name)
     return out
+
+
+def shift_events(proc, events, collections):
+    """update(), and for the shifted passes only the events that pass the
+    shift-independent cuts of the nominal pass (proc._pre: lumi, trigger, MET
+    filters). The JER and lepton smearing are done before, so no result changes."""
+    out = update(events, collections)
+    pre = getattr(proc, "_pre", None)
+    return out if pre is None else out[pre]
 
 
 # return run & lumiblock in pairs

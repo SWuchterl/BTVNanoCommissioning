@@ -1,5 +1,5 @@
 from BTVNanoCommissioning.helpers.func import update
-from BTVNanoCommissioning.utils.selection import btag_wp_dict
+from BTVNanoCommissioning.utils.selection import btag_wp_dict, NOPID_T3BBCC
 import numpy as np
 import awkward as ak
 
@@ -492,6 +492,37 @@ def missing_branch(events, campaign=None, extra_taggers=()):
                     f"{bin2d_name}_pt120toinf"
                 ]
                 events["Jet"] = update(events.Jet, update_map)
+
+        if (
+            tagger == "NoPIDParTAK4"
+            and not hasattr(events.Jet, "btagNoPIDParTAK4_t3bbcc2Dbin")
+            and all(hasattr(events.Jet, p) for p in _nopid_probs)
+        ):
+            nj = ak.num(events.Jet)
+            pr = {
+                k: ak.to_numpy(ak.flatten(events.Jet[f"btagNoPIDParTAK4prob{k}"]))
+                for k in ("b", "bb", "c", "cc", "ud", "s", "g")
+            }
+            hfs = pr["b"] + pr["bb"] + pr["c"] + pr["cc"]
+            den = np.where(hfs > 0, hfs, 1.0)
+            cut = NOPID_T3BBCC
+            cat = np.where(
+                hfs / (hfs + pr["ud"] + pr["s"] + pr["g"]) < cut["x0"],
+                0,
+                np.where(
+                    pr["bb"] / den > cut["bb"],
+                    1,
+                    np.where(
+                        pr["cc"] / den > cut["cc"],
+                        2,
+                        3 + np.digitize((pr["b"] - pr["c"]) / den, cut["T"]),
+                    ),
+                ),
+            )
+            cat = np.where(np.any([v < 0 for v in pr.values()], axis=0), -1, cat)
+            events["Jet"] = update(
+                events.Jet, {"btagNoPIDParTAK4_t3bbcc2Dbin": ak.unflatten(cat, nj)}
+            )
 
     if hasattr(events, "METFixEE2017"):
         events["MET"] = events.METFixEE2017

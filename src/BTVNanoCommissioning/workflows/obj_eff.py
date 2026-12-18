@@ -1,4 +1,5 @@
 import importlib.resources
+import functools
 import json
 import gzip
 import os
@@ -175,7 +176,9 @@ ELE_SF = {
 
 def pt_range(path, corr, keys):
     """(min, max) of the pt edges in a correctionlib JSON, below the given category keys."""
-    node = next(c for c in json.load(gzip.open(path))["corrections"] if c["name"] == corr)["data"]
+    node = next(
+        c for c in json.load(gzip.open(path))["corrections"] if c["name"] == corr
+    )["data"]
     lo, hi = np.inf, -np.inf
     stack = [node]
     while stack:
@@ -278,9 +281,21 @@ def jet_vars(jets, gen):
     return {k: ak.to_numpy(v) for k, v in var.items()}, matched
 
 
+def env_vars(jets):
+    """flat pT sum of the other jets with pT > 30 GeV and dR to the nearest other jet (9.9: none)."""
+    pt30 = ak.where(jets.pt > 30, jets.pt, 0)
+    ja, jb = ak.unzip(ak.cartesian([jets, jets], nested=True))
+    dr = ja.delta_r(jb)
+    drnn = ak.fill_none(ak.min(ak.where(dr > 0, dr, 99), axis=2), 9.9)
+    return {
+        "ht30": ak.to_numpy(ak.flatten(ak.sum(pt30, axis=1) - pt30)),
+        "drnn": np.minimum(ak.to_numpy(ak.flatten(drnn)), 9.9),
+    }
+
+
 def keep_prob(d, var, gmask, gc):
     """p = min(SF, 1) for the jets in the SF's mask (gen-matched for "ptgen" SFs), else 1."""
-    if d is None:
+    if d is None or "sf" not in d:
         return np.ones(len(gc))
     idx = tuple(
         np.clip(np.searchsorted(e, var[v], side="right") - 1, 0, len(e) - 2)
@@ -288,6 +303,100 @@ def keep_prob(d, var, gmask, gc):
     )
     m = gmask if "ptgen" in d["vars"] else gc
     return np.where(m, np.minimum(np.asarray(d["sf"])[idx], 1), 1)
+
+
+JES25 = "/cvmfs/cms-griddata.cern.ch/cat/metadata/JME/Run3-25Prompt-Summer24-NanoAODv15/latest/jet_jerc.json.gz"
+jes25 = functools.lru_cache(None)(lambda: correctionlib.CorrectionSet.from_file(JES25))
+
+
+def pt_var(d, jets, var):
+    """flat MC jet pT of a closure variant (None: unchanged), applied in this order:
+    jer k: pT_gen + k (pT - pT_gen) for gen-matched jets; nh k: pT x (1 - neHEF (1 - k)), k may depend on pT;
+    s: pT x s; jes [[source, theta, |partonFlavour| list or null], ...]: pT x (1 + theta unc).
+    ponytail: JES sources of the 2025 MC JEC (Summer24Prompt25_V3) for every campaign.
+    """
+    if d is None or not {"jer", "nh", "s", "st", "jes"} & d.keys():
+        return None
+    fj = ak.flatten(jets)
+    pt = var["pt"].astype(float)
+    if (
+        "jer" in d
+    ):  # k, or [[pT_gen points], [k points]]: linear in pT_gen, constant outside
+        g = var["ptgen"]
+        k = np.interp(g, *d["jer"]) if isinstance(d["jer"], list) else d["jer"]
+        pt = np.where(g > 0, g + k * (pt - g), pt)
+    if "nh" in d:  # k, or [[pT points], [k points]]: k linear in pT, constant outside
+        k = np.interp(pt, *d["nh"]) if isinstance(d["nh"], list) else d["nh"]
+        pt = pt * (1 - ak.to_numpy(fj.neHEF) * (1 - k))
+    s = d.get("s", 1)
+    pt = pt * (np.interp(pt, *s) if isinstance(s, list) else s)
+    if "st" in d:  # s table [|eta| bin][N_ch bin][pT point], linear in pT
+        t = d["st"]
+        ie = np.digitize(np.abs(ak.to_numpy(fj.eta)), t["eta"])
+        ic = np.digitize(ak.to_numpy(fj.chMultiplicity), t["nch"])
+        f = np.ones_like(pt)
+        for a, row in enumerate(t["s"]):
+            for b, sv in enumerate(row):
+                m = (ie == a) & (ic == b)
+                f[m] = np.interp(pt[m], t["pt"], sv)
+        pt = pt * f
+    if d.get("jes"):
+        cs = jes25()
+        eta = ak.to_numpy(fj.eta).astype(float)
+        pf = np.abs(ak.to_numpy(fj.partonFlavour))
+        for src, th, fl in d["jes"]:
+            u = cs[f"Summer24Prompt25_V3_MC_{src}_AK4PFPuppi"].evaluate(eta, pt)
+            pt = pt * (1 + th * u * (np.isin(pf, fl) if fl else 1))
+    return pt
+
+
+REGJSON = "/eos/cms/store/group/phys_jetmet/ExpJEC/json_files_Reg/Run3Summer24Prompt{}/latest/regJet_jerc.json.gz"
+
+
+def reg_shifts(ns, events, shifts, mode):
+    """BTV_JET_REG=PNet|PNetnu|UParT|UParTnu|UParTb: JME pT-regressed jets with the dedicated JEC/JER.
+    raw pT x regression (PNet nu: x RegPtRawCorr x Neutrino; UParT nu: x Neutrino alone, a total factor);
+    UParTb: Neutrino set for btagUParTAK4B > 0.0246 (loose), plain set otherwise.
+    Jets without a valid regression (output <= 0: pT < 15 GeV, UParT |eta| > 2.5) and the MET keep the
+    standard correction. BTV_JET_REG_V1=1: UParTAK4V1 branches.
+    """
+    net = "UParT" if mode.startswith("UParT") else "PNet"
+    br = (
+        "PNet"
+        if net == "PNet"
+        else ("UParTAK4V1" if os.environ.get("BTV_JET_REG_V1") == "1" else "UParTAK4")
+    )
+    cset = correctionlib.CorrectionSet.from_file(REGJSON.format(ns._year[2:]))
+    reg = {}
+    for nu in (False, True) if mode == "UParTb" else (mode.endswith("nu"),):
+        c = events.Jet[f"{br}RegPtRawCorr"]
+        if nu:
+            n = events.Jet[f"{br}RegPtRawCorrNeutrino"]
+            c = c * n if net == "PNet" else n
+        ok = c > 0
+        jet = ak.with_field(
+            events.Jet,
+            ak.where(ok, 1 - (1 - events.Jet.rawFactor) * c, events.Jet.rawFactor),
+            "rawFactor",
+        )
+        algo = f"AK4PFPuppi{net}Regression" + ("PlusNeutrino" if nu else "")
+        sm = {**ns.SF_map, "JME": cset, "JME_jet_algo": algo}
+        _, s = common_shifts(
+            types.SimpleNamespace(**{**vars(ns), "SF_map": sm}),
+            update(events, {"Jet": jet}),
+        )
+        reg[nu] = (s, ok)
+    isb = events.Jet.btagUParTAK4B > 0.0246 if mode == "UParTb" else None
+    out = []
+    for i, (coll, name) in enumerate(shifts):
+        js, pt, m = coll["Jet"], coll["Jet"].pt, coll["Jet"].mass
+        for nu, (s, ok) in reg.items():
+            use = ok if isb is None else ok & (isb if nu else ~isb)
+            jr = s[i][0]["Jet"]
+            pt, m = ak.where(use, jr.pt, pt), ak.where(use, jr.mass, m)
+        js = ak.with_field(ak.with_field(js, pt, "pt"), m, "mass")
+        out.append(({**coll, "Jet": js[ak.argsort(js.pt, ascending=False)]}, name))
+    return out
 
 
 def pbinom(q):
@@ -300,14 +409,14 @@ def pbinom(q):
     return P
 
 
-def jet_sf_closure(out, path, jets, good_c, jid, gen, lepz, z, w):
+def jet_sf_closure(out, path, jets, jid, gen, lepz, z, w):
     """test hook BTV_JET_SF=<json>: keep prob. p = min(SF, 1) per central Tight jet (other jets p = 1);
     an SF binned in "ptgen" applies to Tight jets matched to a gen jet with |eta_gen| < 2.5.
     Fills N jets (pT > 30) and the leading jet as event-weight expectations; no jet is removed.
     """
     n = np.asarray(ak.fill_none(ak.num(jets), 0))
     var, matched = jet_vars(jets, gen)
-    gc = ak.to_numpy(ak.flatten(good_c))
+    var.update(env_vars(jets))
     gmask = ak.to_numpy(ak.flatten(jid & matched)) & (var["absetagen"] < 2.5)
     genc = gen[
         ak.fill_none(
@@ -322,7 +431,6 @@ def jet_sf_closure(out, path, jets, good_c, jid, gen, lepz, z, w):
         absetagen=ak.fill_none(abs(lg.eta), 0),
         weight=w,
     )
-    c30 = gc & (var["pt"] > 30)
     K = max(1, min(int(n.max(initial=0)), 12))  # ponytail: jets beyond the 12th ignored
 
     def pad(x):
@@ -332,33 +440,40 @@ def jet_sf_closure(out, path, jets, good_c, jid, gen, lepz, z, w):
 
     zpt = np.asarray(ak.fill_none(z.pt, 0))
     ae = pad(var["abseta"])
-    bal = np.where(
-        pad(ak.to_numpy(ak.flatten(abs(jets.delta_phi(z)) > 2.7))) > 0,
-        pad(var["pt"]) / zpt[:, None],
-        -1.0,
-    )
+    rec = pad(ak.to_numpy(ak.flatten(abs(jets.delta_phi(z)) > 2.7)))
+    tj = ak.to_numpy(ak.flatten(jid)) & (var["abseta"] < 2.5)
     for name, d in [("none", None)] + list(json.load(open(path)).items()):
-        p = keep_prob(d, var, gmask, gc)
-        tj = ak.to_numpy(ak.flatten(jid)) & (var["abseta"] < 2.5)
+        # a pT variant moves jets across the 15/20/30 GeV thresholds and reorders them
+        ptv = pt_var(d, jets, var)
+        ptv = var["pt"] if ptv is None else ptv
+        gcv = tj & (ptv > 20)
+        p = keep_prob(d, var, gmask, gcv) * (ptv > 15)
         out["clos_jet"].fill(
             sf=name,
-            pt=var["pt"][tj],
+            pt=ptv[tj],
             abseta=var["abseta"][tj],
             weight=(np.repeat(w, n) * p)[tj],
         )
-        P = pbinom(pad(np.where(c30, p, 0)))
+        P = pbinom(pad(np.where(gcv & (ptv > 30), p, 0)))
         for k in range(min(K + 1, 16)):
             out["clos_njet"].fill(sf=name, n=np.full(len(zpt), k), weight=w * P[:, k])
-        pp = pad(p) * (np.arange(K)[None, :] < n[:, None])
+        ptp = pad(ptv)
+        o = np.argsort(-ptp, axis=1, kind="stable")
+        ptp = np.take_along_axis(ptp, o, axis=1)
+        aep = np.take_along_axis(ae, o, axis=1)
+        bal = np.where(np.take_along_axis(rec, o, axis=1) > 0, ptp / zpt[:, None], -1.0)
+        pp = np.take_along_axis(
+            pad(p) * (np.arange(K)[None, :] < n[:, None]), o, axis=1
+        )
         before = np.cumprod(np.c_[np.ones(len(zpt)), 1 - pp[:, :-1]], axis=1)
         # alpha cut: every found jet after the leading one has pT < max(15, 0.3 pT(Z))
-        f = np.where(pad(var["pt"]) >= np.maximum(15, 0.3 * zpt)[:, None], 1 - pp, 1)
+        f = np.where(ptp >= np.maximum(15, 0.3 * zpt)[:, None], 1 - pp, 1)
         after = np.c_[np.cumprod(f[:, ::-1], axis=1)[:, ::-1][:, 1:], np.ones(len(zpt))]
         for j in range(K):
             out["clos_lead"].fill(
                 sf=name,
                 zpt=zpt,
-                abseta=ae[:, j],
+                abseta=aep[:, j],
                 bal=bal[:, j],
                 weight=w * pp[:, j] * before[:, j] * after[:, j],
             )
@@ -376,14 +491,18 @@ def emu_fill(out, jets, jid, gen, w, variants):
     Per SF variant the expected N(jets pT > 30) and jets per pT bin, given the selection
     (event weights from the keep probabilities, no jet removed). gen None (data): p = 1.
     """
-    jets = jets[jid & (abs(jets.eta) < 2.5) & (jets.pt > 20)]
+    psel = jid & (abs(jets.eta) < 2.5) & (jets.pt > 20)
+    env = {k: v[ak.to_numpy(ak.flatten(psel))] for k, v in env_vars(jets).items()}
+    jets = jets[psel]
     n = np.asarray(ak.fill_none(ak.num(jets), 0))
     if gen is None:
         fj = ak.flatten(jets)
         var = {"pt": ak.to_numpy(fj.pt), "abseta": ak.to_numpy(abs(fj.eta))}
         gmask, flav = np.zeros(len(var["pt"]), bool), np.zeros(len(var["pt"]), int)
+        var.update(env)
     else:
         var, matched = jet_vars(jets, gen)
+        var.update(env)
         gmask = ak.to_numpy(ak.flatten(matched)) & (var["absetagen"] < 2.5)
         pf = np.abs(ak.to_numpy(ak.flatten(jets.partonFlavour)))
         flav = np.select(
@@ -397,8 +516,12 @@ def emu_fill(out, jets, jid, gen, w, variants):
             ak.fill_none(ak.pad_none(ak.unflatten(x, n), K, clip=True), 0)
         ).astype(float)
 
-    hi, c30 = var["pt"] > 50, var["pt"] > 30
     for name, d in variants:
+        ptv = pt_var(
+            d, jets, var
+        )  # ponytail: jets below 20 GeV before the shift not included
+        ptv = var["pt"] if ptv is None else ptv
+        hi, c30 = ptv > 50, ptv > 30
         p = keep_prob(d, var, gmask, gc)
         lost_hi = np.prod(
             1 - pad(np.where(hi, p, 0)), axis=1
@@ -411,11 +534,43 @@ def emu_fill(out, jets, jid, gen, w, variants):
         sel = np.repeat(1 - lost_hi, n)
         out["emu_jet"].fill(
             sf=name,
-            pt=var["pt"],
+            pt=ptv,
             abseta=var["abseta"],
             flav=flav,
             weight=np.repeat(w, n) * p * np.where(hi, 1, sel),
         )
+
+
+def emu25_fill(out, jets, jid, gen, w, variants):
+    """e-mu (ttbar) test without a cut on the jets: N(Tight jets, |eta| < 2.5, pT > thr) of all events,
+    and these jets vs pT and N, thr = 20 and 25 GeV. Only pT variants (variants with keep probabilities "sf" are skipped).
+    """
+    # 15 GeV: a variant can move jets up across 20 GeV
+    jets = jets[jid & (abs(jets.eta) < 2.5) & (jets.pt > 15)]
+    n = ak.to_numpy(ak.num(jets))
+    iev = np.repeat(np.arange(len(n)), n)
+    if gen is None:
+        fj = ak.flatten(jets)
+        var = {"pt": ak.to_numpy(fj.pt), "abseta": ak.to_numpy(abs(fj.eta))}
+    else:
+        var, _ = jet_vars(jets, gen)
+    for name, d in variants:
+        if d and "sf" in d:
+            continue
+        ptv = pt_var(d, jets, var)
+        ptv = var["pt"] if ptv is None else ptv
+        for thr in (20, 25):
+            c = ptv > thr
+            nj = np.bincount(iev[c], minlength=len(n))
+            out["emu25_njet"].fill(sf=name, thr=thr, n=nj, weight=w)
+            out["emu25_jet"].fill(
+                sf=name,
+                thr=thr,
+                pt=ptv[c],
+                abseta=var["abseta"][c],
+                n=nj[iev[c]],
+                weight=np.asarray(w)[iev[c]],
+            )
 
 
 class NanoProcessor(processor.ProcessorABC):
@@ -465,7 +620,11 @@ class NanoProcessor(processor.ProcessorABC):
         }
         # own attribute: SF_map is rebuilt from the config when pickled to workers
         self.pu_alt = (
-            {"LUM": correctionlib.CorrectionSet.from_file(os.environ["BTV_PU_FILE"].format(year=year))}
+            {
+                "LUM": correctionlib.CorrectionSet.from_file(
+                    os.environ["BTV_PU_FILE"].format(year=year)
+                )
+            }
             if os.environ.get("BTV_PU_FILE")
             else None
         )
@@ -482,10 +641,11 @@ class NanoProcessor(processor.ProcessorABC):
         nlep = ak.sum(lep.pt > 9, axis=1) >= 2
         if self.ch == "M" and self._year != "2017":
             # e-mu events for the ttbar jet test
-            nlep = nlep | (
-                (ak.sum(events.Muon.pt > 9, axis=1) >= 1)
-                & (ak.sum(events.Electron.pt > 9, axis=1) >= 1)
+            emu = (ak.sum(events.Muon.pt > 9, axis=1) >= 1) & (
+                ak.sum(events.Electron.pt > 9, axis=1) >= 1
             )
+            # BTV_EMU=1: only these events (fast ttbar-only run, the Z histograms are not complete)
+            nlep = emu if os.environ.get("BTV_EMU") == "1" else nlep | emu
         events = events[events.HLT[self.c["hlt"]] & nlep]
         # common_shifts without the event-level jet veto: the veto is studied here
         noveto = types.SimpleNamespace(
@@ -496,6 +656,8 @@ class NanoProcessor(processor.ProcessorABC):
         )
         veto_any = ak.any(jetveto(events.Jet, self.SF_map) > 0, axis=1)
         _, shifts = common_shifts(noveto, events)
+        if os.environ.get("BTV_JET_REG"):
+            shifts = reg_shifts(noveto, events, shifts, os.environ["BTV_JET_REG"])
         collections, _ = shifts[0]
         for coll, name in shifts[1:]:
             if name in JSHIFT:
@@ -577,6 +739,26 @@ class NanoProcessor(processor.ProcessorABC):
                 hist.axis.Regular(60, 0, 3, name="bal", label="pT(jet)/pT(Z)"),
                 storage=W,
             ),
+            "bal_alpha": hist.Hist(
+                a_step,
+                a_zpt,
+                hist.axis.Variable([0, 1.3, 2.5], name="abseta"),
+                hist.axis.Variable(
+                    [0, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.6, 1e3], name="alpha"
+                ),
+                hist.axis.StrCategory(["db", "mpf", "mpfraw", "dbgen"], name="var"),
+                hist.axis.Regular(80, -1, 3, name="value"),
+                storage=W,
+            ),
+            "bal_nch": hist.Hist(
+                a_step,
+                a_zpt,
+                hist.axis.Variable([0, 1.3, 2.5], name="abseta"),
+                hist.axis.Variable([0, 5, 7, 10, 15, 100], name="nch"),
+                hist.axis.IntCategory([0, 1, 4, 5, 21], name="flav"),
+                hist.axis.Regular(60, 0, 3, name="bal", label="pT(jet)/pT(Z)"),
+                storage=W,
+            ),
             "jet_tag": hist.Hist(
                 a_step,
                 hist.axis.IntCategory([0, 4, 5], name="flav"),
@@ -626,6 +808,22 @@ class NanoProcessor(processor.ProcessorABC):
                 ),
                 hist.axis.Variable([0, 1.3, 2.5], name="abseta"),
                 hist.axis.IntCategory([0, 1, 4, 5, 21], name="flav"),
+                storage=W,
+            ),
+            "emu25_njet": hist.Hist(
+                hist.axis.StrCategory([], growth=True, name="sf"),
+                hist.axis.IntCategory([20, 25], name="thr"),
+                hist.axis.Integer(0, 16, name="n"),
+                storage=W,
+            ),
+            "emu25_jet": hist.Hist(
+                hist.axis.StrCategory([], growth=True, name="sf"),
+                hist.axis.IntCategory([20, 25], name="thr"),
+                hist.axis.Variable(
+                    [20, 25, 30, 40, 50, 70, 100, 150, 250, 500], name="pt"
+                ),
+                hist.axis.Variable([0, 1.3, 2.5], name="abseta"),
+                hist.axis.Integer(1, 9, name="n"),
                 storage=W,
             ),
             "clos_jet": hist.Hist(
@@ -694,6 +892,16 @@ class NanoProcessor(processor.ProcessorABC):
                 a_zpt,
                 hist.axis.Variable([0, 1.3, 2.0, 2.5, 3.0, 5.0], name="abseta"),
                 hist.axis.Regular(60, 0, 3, name="bal", label="pT(jet)/pT(Z)"),
+                storage=W,
+            ),
+            # Tight jets |eta| < 2.5: pT sum of the other jets with pT > 30 GeV, dR to the nearest other jet
+            "jet_env": hist.Hist(
+                a_step,
+                hist.axis.Variable([15, 20, 25, 30, 40, 50, 70, 100, 200], name="pt"),
+                hist.axis.Variable([0, 1.3, 2.5], name="abseta"),
+                hist.axis.Variable([0, 30, 60, 120, 250, 1e5], name="ht30"),
+                hist.axis.Variable([0.4, 0.6, 0.8, 1.2, 2.0, 10], name="drnn"),
+                hist.axis.Variable([0, 20, 30, 50, 100, 1e4], name="zpt"),
                 storage=W,
             ),
             "jet_frac": hist.Hist(
@@ -879,7 +1087,9 @@ class NanoProcessor(processor.ProcessorABC):
                 sf_file = os.environ.get("BTV_JET_SF")
                 if sf_file and not isData:
                     variants += list(json.load(open(sf_file)).items())
-                emu_fill(out, je, jide, None if isData else ev_e.GenJet, we, variants)
+                gj = None if isData else ev_e.GenJet
+                emu_fill(out, je, jide, gj, we, variants)
+                emu25_fill(out, je, jide, gj, we, variants)
 
         # --- tag-and-probe: one entry per (tag, probe) pair
         npair = ak.num(pairs)
@@ -1055,9 +1265,11 @@ class NanoProcessor(processor.ProcessorABC):
             ljid = ak.fill_none(ak.firsts(jid), False)
             sf_file = os.environ.get("BTV_JET_SF")
             if sf_file and not isData and jsteps is steps:
-                jet_sf_closure(
-                    out, sf_file, jets, good_c, jid, ev.GenJet, lepz, z, zw["sf"]
-                )
+                jet_sf_closure(out, sf_file, jets, jid, ev.GenJet, lepz, z, zw["sf"])
+            env = env_vars(jets)
+            env_ht, env_dr = env["ht30"], env["drnn"]
+            env_m = ak.to_numpy(ak.flatten(jid & (abs(jets.eta) < 2.5)))
+            env_z = np.repeat(ak.to_numpy(z.pt), ak.to_numpy(nj))[env_m]
             for s in jsteps:
                 w = zw["sf" if s in JSHIFT.values() else s]
                 wj = np.repeat(w, ak.to_numpy(nj))
@@ -1089,6 +1301,16 @@ class NanoProcessor(processor.ProcessorABC):
                     eta=fj.eta,
                     weight=wj,
                 )
+                if s in ("raw", "sf"):
+                    out["jet_env"].fill(
+                        step=s,
+                        pt=ak.to_numpy(fj.pt)[env_m],
+                        abseta=np.abs(ak.to_numpy(fj.eta))[env_m],
+                        ht30=env_ht[env_m],
+                        drnn=env_dr[env_m],
+                        zpt=env_z,
+                        weight=wj[env_m],
+                    )
                 m30 = ak.to_numpy(fj.pt > 30)
                 out["jet_map"].fill(
                     step=s,
@@ -1120,6 +1342,54 @@ class NanoProcessor(processor.ProcessorABC):
                     zpt=z.pt[a],
                     abseta=ak.fill_none(abs(lead.eta), -1)[a],
                     nehef=ak.fill_none(lead.neHEF, -1)[a],
+                    bal=bal[a],
+                    weight=w[a],
+                )
+                lpf = (
+                    np.abs(ak.to_numpy(ak.fill_none(lead.partonFlavour, 0)))[a]
+                    if not isData
+                    else 0
+                )
+                # DB, MPF (type-1 MET with this JEC), raw MPF (RawPuppiMET), MC: gen-jet DB; vs alpha
+                rc = ak.to_numpy(recoil)
+                al = ak.to_numpy(sub_pt / z.pt)[rc]
+                rv = {
+                    "db": ak.to_numpy(bal)[rc],
+                    "mpf": ak.to_numpy(
+                        1 + ev.MET.pt * np.cos(ev.MET.phi - z.phi) / z.pt
+                    )[rc],
+                    "mpfraw": ak.to_numpy(
+                        1
+                        + ev.RawPuppiMET.pt * np.cos(ev.RawPuppiMET.phi - z.phi) / z.pt
+                    )[rc],
+                }
+                if not isData:
+                    gi = ak.fill_none(lead.genJetIdx, -1)
+                    ok = (gi >= 0) & (gi < ak.num(ev.GenJet))
+                    gpt = ak.fill_none(
+                        ak.firsts(ev.GenJet[ak.singletons(ak.mask(gi, ok))].pt), -1
+                    )
+                    rv["dbgen"] = ak.to_numpy(gpt / z.pt)[rc]
+                for v_, x_ in rv.items():
+                    out["bal_alpha"].fill(
+                        step=s,
+                        zpt=ak.to_numpy(z.pt)[rc],
+                        abseta=ak.to_numpy(ak.fill_none(abs(lead.eta), -1))[rc],
+                        alpha=al,
+                        var=v_,
+                        value=x_,
+                        weight=np.asarray(w)[rc],
+                    )
+                out["bal_nch"].fill(
+                    step=s,
+                    zpt=z.pt[a],
+                    abseta=ak.fill_none(abs(lead.eta), -1)[a],
+                    nch=ak.fill_none(lead.chMultiplicity, -1)[a],
+                    flav=np.select(
+                        [lpf == 5, lpf == 4, lpf == 21, (lpf >= 1) & (lpf <= 3)],
+                        [5, 4, 21, 1],
+                        0,
+                    ),
                     bal=bal[a],
                     weight=w[a],
                 )
@@ -1223,7 +1493,9 @@ class NanoProcessor(processor.ProcessorABC):
         for v, vt in [("", "nominal"), ("_up", "systup"), ("_down", "systdown")]:
             if v and not syst:
                 continue
-            res["tightIso" + v] = res["tightID" + v] * self.SF_map["MUO"][iso].evaluate(eta, pt, vt)
+            res["tightIso" + v] = res["tightID" + v] * self.SF_map["MUO"][iso].evaluate(
+                eta, pt, vt
+            )
             if self._year == "2017":
                 res["mvaonly" + v] = res["tightID" + v]
         return res

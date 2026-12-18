@@ -88,6 +88,12 @@ SPLIT=$WORKDIR/split_samples.json
 # run_one <workflow> <year> <campaign> <outputDir> <sample json>: runner.py + stage-out
 run_one() {
 local WF=$1 YEAR=$2 CAMPAIGN=$3 OUTDIR=$4
+# write EOS outputs with xrdcp, not through the FUSE mount
+case $OUTDIR in
+    /eos/user/*) OUTDIR=root://eosuser.cern.ch/$OUTDIR ;;
+    /eos/home-?/*) OUTDIR=root://eosuser.cern.ch//eos/user/${OUTDIR:10:1}${OUTDIR:11} ;;
+    /eos/*) OUTDIR=root://eoscms.cern.ch/$OUTDIR ;;
+esac
 local DONE=$OUTDIR/hists_$JOBID/hists_$JOBID.coffea
 if [[ $OUTDIR == root://* ]]; then
     host=${OUTDIR#root://}; xrdfs root://${host%%/*} stat /${host#*/}/hists_$JOBID/hists_$JOBID.coffea >/dev/null 2>&1 && DONE_OK=1 || DONE_OK=0

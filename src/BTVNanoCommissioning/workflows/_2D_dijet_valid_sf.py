@@ -1,4 +1,5 @@
 import awkward as ak, numpy as np
+from BTVNanoCommissioning.utils.jet_study import add_jet_study, attach_lepton_shifts
 import correctionlib
 import os
 from coffea import processor
@@ -27,7 +28,11 @@ from BTVNanoCommissioning.utils.histogramming.histograms.dijet_2D import (
     book_tag_split,
     dijet_writer,
 )
-from BTVNanoCommissioning.utils.array_writer import array_writer
+from BTVNanoCommissioning.utils.array_writer import (
+    array_writer,
+    start_union,
+    flush_union,
+)
 from BTVNanoCommissioning.utils.selection import (
     jet_id,
     MET_filters,
@@ -129,12 +134,17 @@ class NanoProcessor(processor.ProcessorABC):
             ttbar_reweights=self.ttbar_reweights,
             campaign=self._campaign,
         )
+        events["Jet", "nanoIdx"] = ak.local_index(events.Jet.pt)
         vetoed_events, shifts = common_shifts(self, events)
+        attach_lepton_shifts(shifts)
+        start_union(self, shifts)
 
-        return accumulate_shifts(
+        out = accumulate_shifts(
             self.process_shift(update(vetoed_events, collections), sumws, name)
             for collections, name in shifts
         )
+        flush_union(self)
+        return out
 
     def process_shift(self, events, sumws, shift_name):
         dataset = events.metadata["dataset"]
@@ -307,6 +317,7 @@ class NanoProcessor(processor.ProcessorABC):
                     dataset,
                     isRealData,
                     empty=True,
+                    sumws=sumws,
                 )
             return {dataset: output}
 
@@ -444,6 +455,7 @@ class NanoProcessor(processor.ProcessorABC):
             )
         # Output arrays
         if self.isArray:
+            add_jet_study(self, systematics[0], pruned_ev, [], isRealData)
             array_writer(
                 self,
                 pruned_ev,
@@ -453,6 +465,7 @@ class NanoProcessor(processor.ProcessorABC):
                 dataset,
                 isRealData,
                 schema="SLIM_DIJET",
+                sumws=sumws,
             )
 
         return {dataset: output}

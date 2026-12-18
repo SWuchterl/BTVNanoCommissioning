@@ -1,4 +1,5 @@
 import awkward as ak, numpy as np
+from BTVNanoCommissioning.utils.jet_study import add_jet_study, attach_lepton_shifts
 from coffea import processor
 
 # functions to load SFs, corrections
@@ -12,7 +13,7 @@ from BTVNanoCommissioning.utils.correction import (
 
 # user helper function
 from BTVNanoCommissioning.helpers.func import (
-    update,
+    shift_events,
     dump_lumi,
     PFCand_link,
     SV_link,
@@ -25,7 +26,11 @@ from BTVNanoCommissioning.utils.histogramming.histogrammer import (
     histogrammer,
     histo_writer,
 )
-from BTVNanoCommissioning.utils.array_writer import array_writer
+from BTVNanoCommissioning.utils.array_writer import (
+    array_writer,
+    start_union,
+    flush_union,
+)
 from BTVNanoCommissioning.utils.selection import (
     HLT_helper,
     jet_id,
@@ -79,12 +84,20 @@ class NanoProcessor(processor.ProcessorABC):
             ttbar_reweights=self.ttbar_reweights,
             campaign=self._campaign,
         )
+        events["Jet", "nanoIdx"] = ak.local_index(events.Jet.pt)
         vetoed_events, shifts = common_shifts(self, events)
+        attach_lepton_shifts(shifts)
+        start_union(self, shifts)
+        self._pre = None
 
-        return accumulate_shifts(
-            self.process_shift(update(vetoed_events, collections), sumws, name)
+        out = accumulate_shifts(
+            self.process_shift(
+                shift_events(self, vetoed_events, collections), sumws, name
+            )
             for collections, name in shifts
         )
+        flush_union(self)
+        return out
 
     def process_shift(self, events, sumws, shift_name):
         dataset = events.metadata["dataset"]
@@ -138,6 +151,7 @@ class NanoProcessor(processor.ProcessorABC):
             # events.Muon/Electron are overwritten with the selected leptons
             # below; None-handling documented in jet_veto_lepton_clean.
             req_clean_veto = jet_veto_lepton_clean(events, self._campaign)
+        all_mu, all_el = events.Muon, events.Electron
 
         ## Muon cuts
         # muon twiki: https://twiki.cern.ch/twiki/bin/view/CMS/SWGuideMuonIdRun2
@@ -233,16 +247,16 @@ class NanoProcessor(processor.ProcessorABC):
         if self.selMod == "ttdilep_sf_2D":
             event_MET = ak.zip(
                 {
-                    "pt": events.PuppiMET.pt,
-                    "eta": ak.zeros_like(events.PuppiMET.pt),
-                    "phi": events.PuppiMET.phi,
-                    "mass": ak.zeros_like(events.PuppiMET.pt),
+                    "pt": events.MET.pt,
+                    "eta": ak.zeros_like(events.MET.pt),
+                    "phi": events.MET.phi,
+                    "mass": ak.zeros_like(events.MET.pt),
                 },
                 with_name="PtEtaPhiMLorentzVector",
             )
-            req_MET = events.PuppiMET.pt > 20
+            req_MET = events.MET.pt > 20
             # transverse mass of the (leading electron + leading muon) system
-            # against PuppiMET; only 1-cos(dphi) enters, so no phi wrapping is
+            # against the corrected MET; only 1-cos(dphi) enters, so no phi wrapping is
             # needed
             ll = events.Electron[:, 0] + events.Muon[:, 0]
             mtll = np.sqrt(
@@ -251,6 +265,12 @@ class NanoProcessor(processor.ProcessorABC):
             # 50 GeV (was 100, Run 2): 73 % instead of 45 % of the events, purity 0.905 vs 0.908 (scan 2026-10-23)
             req_mtll = ak.fill_none(mtll > 50, False)
         req_metfilter = MET_filters(events, self._campaign)
+        if (
+            shift_name is None
+        ):  # shift-independent cuts: the shifted passes run on these events only
+            self._pre = ak.to_numpy(
+                ak.fill_none(req_lumi & req_trig & req_metfilter, False)
+            )
 
         event_level = (
             req_trig
@@ -272,10 +292,11 @@ class NanoProcessor(processor.ProcessorABC):
                     events[event_level],
                     events,
                     None,
-                    ["nominal"],
+                    [shift_name or "nominal"],
                     dataset,
                     isRealData,
                     empty=True,
+                    sumws=sumws,
                 )
             return {dataset: output}
 
@@ -343,10 +364,27 @@ class NanoProcessor(processor.ProcessorABC):
         # Configure histograms
         if not self.noHist:
             output = histo_writer(
-                pruned_ev, output, weights, systematics, self.isSyst, self.SF_map
+                pruned_ev,
+                output,
+                weights,
+                systematics,
+                self.isSyst,
+                self.SF_map,
+                only=None if shift_name is None else "sf2d_",
             )
         # Output arrays
         if self.isArray:
+            if self.selMod == "ttdilep_sf_2D":
+                add_jet_study(
+                    self,
+                    systematics[0],
+                    pruned_ev,
+                    [pruned_ev.SelMuon, pruned_ev.SelElectron],
+                    isRealData,
+                    muons=all_mu[event_level],
+                    electrons=all_el[event_level],
+                    met=events.MET[event_level],
+                )
             array_writer(
                 self,
                 pruned_ev,
@@ -356,6 +394,7 @@ class NanoProcessor(processor.ProcessorABC):
                 dataset,
                 isRealData,
                 schema="SLIM",
+                sumws=sumws,
                 perJet=(self.selMod == "ttdilep_sf_2D"),
             )
         return {dataset: output}

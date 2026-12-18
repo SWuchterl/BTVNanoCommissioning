@@ -1,4 +1,5 @@
 import awkward as ak, numpy as np
+from BTVNanoCommissioning.utils.jet_study import add_jet_study, attach_lepton_shifts
 from coffea import processor
 
 from BTVNanoCommissioning.utils.correction import (
@@ -10,7 +11,7 @@ from BTVNanoCommissioning.utils.correction import (
 )
 from BTVNanoCommissioning.helpers.func import (
     accumulate_shifts,
-    update,
+    shift_events,
     dump_lumi,
     PFCand_link,
     SV_link_ragged,
@@ -24,7 +25,11 @@ from BTVNanoCommissioning.utils.histogramming.histograms.sf2d import (
     SCHEMES,
     TAG_SEL_CODES,
 )
-from BTVNanoCommissioning.utils.array_writer import array_writer
+from BTVNanoCommissioning.utils.array_writer import (
+    array_writer,
+    start_union,
+    flush_union,
+)
 from BTVNanoCommissioning.utils.selection import (
     HLT_helper,
     jet_id,
@@ -84,12 +89,20 @@ class NanoProcessor(processor.ProcessorABC):
             ttbar_reweights=self.ttbar_reweights,
             campaign=self._campaign,
         )
+        events["Jet", "nanoIdx"] = ak.local_index(events.Jet.pt)
         vetoed_events, shifts = common_shifts(self, events)
+        attach_lepton_shifts(shifts)
+        start_union(self, shifts)
+        self._pre = None
 
-        return accumulate_shifts(
-            self.process_shift(update(vetoed_events, collections), sumws, name)
+        out = accumulate_shifts(
+            self.process_shift(
+                shift_events(self, vetoed_events, collections), sumws, name
+            )
             for collections, name in shifts
         )
+        flush_union(self)
+        return out
 
     def process_shift(self, events, sumws, shift_name):
         dataset = events.metadata["dataset"]
@@ -237,23 +250,29 @@ class NanoProcessor(processor.ProcessorABC):
         ## MET cuts
         event_MET = ak.zip(
             {
-                "pt": events.PuppiMET.pt,
-                "eta": ak.zeros_like(events.PuppiMET.pt),
-                "phi": events.PuppiMET.phi,
-                "mass": ak.zeros_like(events.PuppiMET.pt),
+                "pt": events.MET.pt,
+                "eta": ak.zeros_like(events.MET.pt),
+                "phi": events.MET.phi,
+                "mass": ak.zeros_like(events.MET.pt),
             },
             with_name="PtEtaPhiMLorentzVector",
         )
         req_MET = event_MET.pt > 50.0
         req_metfilter = MET_filters(events, self._campaign)
+        if (
+            shift_name is None
+        ):  # shift-independent cuts: the shifted passes run on these events only
+            self._pre = ak.to_numpy(
+                ak.fill_none(req_lumi & req_trig & req_metfilter, False)
+            )
 
         # Cut on tranverse W mass
         # Calculation taken from https://github.com/cms-btv-pog/BTVNanoCommissioning/blob/9f56298727c9c05df49b5701a0e92f8bf43d610e/src/BTVNanoCommissioning/workflows/ctag_Wctt_valid_sf.py#L299-L305
-        event_dphi = event_iso_lep[:, 0].phi - events.PuppiMET.phi
+        event_dphi = event_iso_lep[:, 0].phi - events.MET.phi
         event_dphi = np.where(event_dphi < np.pi, event_dphi + 2 * np.pi, event_dphi)
         event_dphi = np.where(event_dphi > np.pi, event_dphi - 2 * np.pi, event_dphi)
         event_Wmt = np.sqrt(
-            2 * event_iso_lep[:, 0].pt * events.PuppiMET.pt * (1 - np.cos(event_dphi))
+            2 * event_iso_lep[:, 0].pt * events.MET.pt * (1 - np.cos(event_dphi))
         )
         req_Wmt = event_Wmt > 40
 
@@ -270,10 +289,11 @@ class NanoProcessor(processor.ProcessorABC):
                     events[event_level],
                     events,
                     None,
-                    ["nominal"],
+                    [shift_name or "nominal"],
                     dataset,
                     isRealData,
                     empty=True,
+                    sumws=sumws,
                 )
             return {dataset: output}
 
@@ -356,10 +376,24 @@ class NanoProcessor(processor.ProcessorABC):
         # Configure histograms
         if not self.noHist:
             output = histo_writer(
-                pruned_ev, output, weights, systematics, self.isSyst, self.SF_map
+                pruned_ev,
+                output,
+                weights,
+                systematics,
+                self.isSyst,
+                self.SF_map,
+                only=None if shift_name is None else "sf2d_",
             )
         # Output arrays
         if self.isArray:
+            add_jet_study(
+                self,
+                systematics[0],
+                pruned_ev,
+                [event_iso_lep[event_level][:, 0]],
+                isRealData,
+                met=events.MET[event_level],
+            )
             array_writer(
                 self,
                 pruned_ev,
@@ -369,6 +403,7 @@ class NanoProcessor(processor.ProcessorABC):
                 dataset,
                 isRealData,
                 schema="SLIM",
+                sumws=sumws,
                 perJet=True,
             )
         return {dataset: output}

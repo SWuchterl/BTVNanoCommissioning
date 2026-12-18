@@ -22,6 +22,7 @@ _LEGACY_CODES = [0, 40, 41, 42, 43, 44, 50, 51, 52, 53, 54]
 SCHEMES = {
     "nopid_legacy": ("btagNoPIDParTAK42Dbin", _LEGACY_CODES),
     "nopid_phase4": ("btagNoPIDParTAK4_phase42Dbin", list(range(11))),
+    "nopid_t3bbcc": ("btagNoPIDParTAK4_t3bbcc2Dbin", list(range(11))),
     "upart_legacy": ("btagUParTAK42Dbin", _LEGACY_CODES),
 }
 
@@ -55,6 +56,7 @@ TAG_SEL_CODES = {
         "c4plus": (44,),
     },
     "nopid_phase4": {"b2plus": (8, 9, 10), "c2plus": (1, 3, 5)},
+    "nopid_t3bbcc": {"b2plus": (8, 9, 10), "c2plus": (3, 4, 5)},
     "upart_legacy": {
         "b1plus": (51, 52, 53, 54),
         "b2plus": (52, 53, 54),
@@ -69,8 +71,14 @@ TAG_SEL_CODES = {
 
 # Threshold labels for the ladder histogram, in a fixed display order.
 TAG_LADDER_THRESHOLDS = (
-    "b1plus", "b2plus", "b3plus", "b4plus",
-    "c1plus", "c2plus", "c3plus", "c4plus",
+    "b1plus",
+    "b2plus",
+    "b3plus",
+    "b4plus",
+    "c1plus",
+    "c2plus",
+    "c3plus",
+    "c4plus",
 )
 
 

@@ -217,13 +217,9 @@ class NanoProcessor(processor.ProcessorABC):
 
         sel_jet = event_jet[event_level][:, 0]
 
-        sel_mu = ak.concatenate([sposmu, snegmu])
-        smu = ak.zip(
-            {
-                b: ak.Array(np.reshape(sel_mu[b].to_numpy(), (len(sposmu[b]), 2)))
-                for b in sposmu.fields
-            }
-        )
+        # one (positive, negative) lepton pair per event
+        sel_mu = ak.concatenate([sposmu[:, None], snegmu[:, None]], axis=1)
+        smu = ak.zip({b: sel_mu[b] for b in sposmu.fields})
         # Jets passed tagger working point
         if not isRealData:
             flav = ak.where(

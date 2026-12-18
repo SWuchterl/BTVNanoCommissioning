@@ -108,6 +108,7 @@ def _jet_id_flags(events, campaign):
         "CustomSummer24",
         "CustomSummer24UParTPaper",
         "CustomSummer25",
+        "CustomWinter25",
         "Winter25",
         "Prompt25",
     ]:
@@ -234,6 +235,7 @@ def _ele_etaSC(events, campaign):
             "CustomSummer24",
             "CustomSummer24UParTPaper",
             "CustomSummer25",
+            "CustomWinter25",
             "Winter25",
             "Prompt25",
         ]
@@ -277,6 +279,7 @@ def _ele_promptmvaid(events, campaign):
         "CustomSummer24",
         "CustomSummer24UParTPaper",
         "CustomSummer25",
+        "CustomWinter25",
         "Winter25",
         "Prompt25",
     ]:
@@ -512,6 +515,7 @@ def veto_lepton_collections(events, campaign):
         "CustomSummer24",
         "CustomSummer24UParTPaper",
         "CustomSummer25",
+        "CustomWinter25",
         "Winter25",
         "Prompt25",
     ]:  # NanoAODv15
@@ -633,6 +637,23 @@ _mapping_phase4 = {
     2: {1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 6: 2, 7: 2, 8: 2},
     3: {1: 4, 2: 4, 3: 4, 4: 4, 5: 4, 6: 4, 7: 4, 8: 4},
     4: {1: 1, 2: 3, 3: 5, 4: 6, 5: 7, 6: 8, 7: 9, 8: 10},
+}
+# Tm3bbcc scheme (SFbc-2D/OptimizedWP/docs/25, free-cut search_v1 at x0 = 0.729, Asimov-tested
+# 2026-12-09). From the 7 NoPIDParT probs, HFS = b+bb+c+cc: L0 (code 0) if HFS/sum < x0, else
+# BB (1) if bb/HFS > bb, else CC (2) if cc/HFS > cc, else 3 + digitize((b-c)/HFS, T): C4..C2x, B0..B4.
+NOPID_T3BBCC = {
+    "x0": 0.729,
+    "bb": 0.07398892806813703,
+    "cc": 0.28446967204309137,
+    "T": [
+        -0.8768692223334962,
+        -0.7821891878980993,
+        -0.6848053437161409,
+        -0.5848717953025765,
+        -0.03547055713594227,
+        0.42324225828051015,
+        0.9005188390675499,
+    ],
 }
 _jet_pt_bins = [
     (25, 35),
@@ -1380,3 +1401,4 @@ met_filters = {
 met_filters["CustomSummer24"] = met_filters["Summer24"]
 met_filters["CustomSummer24UParTPaper"] = met_filters["Summer24"]
 met_filters["CustomSummer25"] = met_filters["Prompt25"]
+met_filters["CustomWinter25"] = met_filters["Prompt25"]

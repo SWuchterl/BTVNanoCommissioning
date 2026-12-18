@@ -795,11 +795,11 @@ correction_config["CustomSummer25"] = {
             "Run2025G": "Summer24Prompt25_V3",
         },
         "jetveto": {"Summer24Prompt25_RunCDEFG_V1": "jetvetomap"},
-        # The 2025Prompt EGM era has no electron HLT SFs and no PromptMVA ID SFs (the
-        # selection uses PromptMVA-Tight): take electron reco/ID/HLT SFs from the 2024 era as a
-        # stand-in. Electron scale/smearing keeps its own era (separate "electronSS" key).
+        # Electron reco/ID SFs: 2025Prompt (PromptMVA-Tight, EGM latest 2026-12-04). The 2025
+        # era has no electron HLT SFs: the 2024 HLT SF stays as a stand-in (EGM_HLT).
+        # (V6 and before: reco/ID/HLT all from the 2024 era.)
         "cvmfs_override": {
-            "EGM": "Run3-24CDEReprocessingFGHIPrompt-Summer24-NanoAODv15"
+            "EGM_HLT": "Run3-24CDEReprocessingFGHIPrompt-Summer24-NanoAODv15"
         },
     },
 }
@@ -811,5 +811,34 @@ for _wf, _cfg in correction_config["CustomSummer25"].items():
     ):
         correction_config["CustomSummer25"][_wf] = {
             **_cfg,
-            "EGM": correction_config["Summer24"][_wf]["EGM"],
+            "EGM": {
+                (k if "Trig" in k else k.replace("2024Prompt", "2025Prompt")): v
+                for k, v in correction_config["Summer24"][_wf]["EGM"].items()
+            },
         }
+
+# CustomWinter25: official Run3Winter25 NanoAODv15 MC with 2025 data. As CustomSummer25, but
+# JEC from the Winter25 JME era (its only JER: Summer24Prompt25_JRV1) and private PU weights
+# (2025 Golden profile / Winter25 MC profile, data/LUM/CustomWinter25). Lepton SFs and
+# scale/smearing: 2025 sets measured with Summer24 MC (no Winter25 sets exist).
+# Current JME instead: BTV_JEC_ERA=Run3-25Prompt-Summer24-NanoAODv15:Summer24Prompt25_V3:Summer24Prompt25_JRV2
+correction_config["CustomWinter25"] = {
+    **correction_config["CustomSummer25"],
+    "default": {
+        **correction_config["CustomSummer25"]["default"],
+        "LUM": "puWeights_2025_Winter25MC.json.gz",
+        "JME_path": "/cvmfs/cms-griddata.cern.ch/cat/metadata/JME/Run3-25Prompt-Winter25-NanoAODv15/latest/jet_jerc.json.gz",
+        "JME": {
+            k: (
+                "Winter25Prompt25_V3 Summer24Prompt25_JRV1"
+                if k == "MC"
+                else "Winter25Prompt25_V3"
+            )
+            for k in correction_config["CustomSummer25"]["default"]["JME"]
+        },
+        "cvmfs_override": {
+            **correction_config["CustomSummer25"]["default"]["cvmfs_override"],
+            "LUM": "CustomWinter25",  # no cvmfs dir: forces data/LUM/CustomWinter25
+        },
+    },
+}
