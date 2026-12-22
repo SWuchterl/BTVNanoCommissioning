@@ -60,6 +60,7 @@ class NanoProcessor(processor.ProcessorABC):
         chunksize=75000,
         ttbar_reweights="none",
         selectionModifier="WcM",
+        looseSoftMu=False,
     ):
         self._year = year
         self._campaign = campaign
@@ -71,6 +72,9 @@ class NanoProcessor(processor.ProcessorABC):
         self.chunksize = chunksize
         self.ttbar_reweights = ttbar_reweights
         self.selMod = selectionModifier
+        # loose soft-muon preselection (pT > 3, medium ID, no iso, no EF/ratio cuts);
+        # the nominal selection is kept as mask_softmu_nominal
+        self.looseSoftMu = looseSoftMu
         ## Load corrections
         self.SF_map = load_SF(self._year, self._campaign, self.selMod)
 
@@ -499,6 +503,61 @@ class NanoProcessor(processor.ProcessorABC):
         )
 
         event_level = ak.fill_none(event_level, False)
+        if self.looseSoftMu:
+            # one soft muon per event: the nominal leading one if the event passes
+            # the nominal selection (so mask_softmu_nominal == 1 reproduces it),
+            # otherwise the leading loose one
+            req_nominal = event_level
+            muidx = ak.local_index(events.Muon.pt)
+            nom_mu = (
+                (events.Muon.pt < 25)
+                & (abs(events.Muon.eta) < 2.4)
+                & (events.Muon.tightId > 0.5)
+                & (events.Muon.pfRelIso04_all > 0.25)
+            )
+            loose_mu = (
+                (events.Muon.pt < 25)
+                & (abs(events.Muon.eta) < 2.4)
+                & (events.Muon.pt > 3.0)
+                & (events.Muon.mediumId > 0.5)
+            )
+            chosen = ak.where(
+                req_nominal,
+                ak.firsts(muidx[nom_mu]),
+                ak.firsts(muidx[loose_mu]),
+            )
+            soft_muon = events.Muon[muidx == ak.fill_none(chosen, -1)]
+            soft_muon = ak.pad_none(soft_muon, 1, axis=1)
+            soft_muon["dxySig"] = soft_muon.dxy / soft_muon.dxyErr
+            smu = soft_muon[:, 0]
+            req_softmu_injet = ak.fill_none(event_jet_0.delta_r(smu) <= 0.4, False)
+            dilep_mass = iso_lep + smu
+            if isMu and "noMuVeto" not in self.selMod:
+                req_dilepmass = (dilep_mass.mass > 12.0) & (
+                    (dilep_mass.mass < 80) | (dilep_mass.mass > 100)
+                )
+            req_softmu_pt = ak.fill_none(smu.pt > 5.0, False)
+            req_pTratio = (smu.pt / event_jet_0.pt) < muonpTratioCut
+            event_level = req_nominal | ak.fill_none(
+                req_trig
+                & req_lumi
+                & req_lep
+                & req_jets
+                & ~ak.is_none(chosen)
+                & req_softmu_injet
+                & req_dilepmass
+                & req_mtw
+                & req_metfilter
+                & req_met_pt
+                & req_jetmet_dphi
+                & req_metTrkmet_dphi
+                & req_WpT
+                & req_jWpTratio
+                & req_dphi_Wjet
+                & req_jetl_dphi
+                & req_mtw_max120,
+                False,
+            )
         if len(events[event_level]) == 0:
             if self.isArray:
                 array_writer(
@@ -651,6 +710,14 @@ class NanoProcessor(processor.ProcessorABC):
         pruned_ev["mask_softmu_pt"] = req_softmu_pt[event_level]
         pruned_ev["mask_jWpTratio"] = req_jWpTratio[event_level]
         pruned_ev["mask_dphi_Wjet"] = req_dphi_Wjet[event_level]
+        if self.looseSoftMu:
+            pruned_ev["mask_softmu_nominal"] = req_nominal[event_level]
+            pruned_ev["mask_softmu_tightId"] = ssmu.tightId
+            pruned_ev["mask_softmu_mediumId"] = ssmu.mediumId
+            pruned_ev["mask_softmu_antiIso"] = ssmu.pfRelIso04_all > 0.25
+            pruned_ev["softmu_pt"] = ssmu.pt
+            pruned_ev["softmu_iso"] = ssmu.pfRelIso04_all
+            pruned_ev["softmu_dxySig"] = ssmu.dxySig
 
         ####################
         # Weight & Geninfo #
@@ -922,7 +989,7 @@ class NanoProcessor(processor.ProcessorABC):
                 systematics,
                 dataset,
                 isRealData,
-                schema="SLIM",
+                schema="SLIM_WCLOOSE" if self.looseSoftMu else "SLIM",
                 sumws=sumws,
             )
 

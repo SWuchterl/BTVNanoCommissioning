@@ -227,6 +227,20 @@ for _s in ("SLIM", "SLIM_DIJET"):
         + [f"SelJet_{b}" for b in JET_BRANCHES]
     )
 
+arraySchema["SLIM_WCLOOSE"] = arraySchema["SLIM"] + [
+    "mask_softmu_nominal",
+    "mask_softmu_pt",
+    "mask_softmu_tightId",
+    "mask_softmu_mediumId",
+    "mask_softmu_antiIso",
+    "mask_muNeEmSum",
+    "mask_muEF",
+    "mask_smj_ptratio",
+    "softmu_pt",
+    "softmu_iso",
+    "softmu_dxySig",
+]
+
 
 def _write_tree(fout, name, data):
     """Write a dict of arrays as a TTree.
