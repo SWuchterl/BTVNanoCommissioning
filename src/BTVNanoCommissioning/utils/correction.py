@@ -699,16 +699,38 @@ def get_corr_inputs(input_dict, corr_obj, jersyst="nom"):
     return input_values
 
 
-def jec_jme_clip(cset, jecname, jet_algo, compound, vals):
-    """data L1L2L3Res as the compound, but the L2L3Residual at max(MC-truth-corrected pT, 30)."""
+def jec_jme_clip(cset, jecname, jet_algo, compound, vals, clip_eta=None, phi=None):
+    """data L1L2L3Res level by level, as the compound.
+    clip_eta (lo, hi): L2L3Residual at max(MC-truth-corrected pT, 30) for lo <= |eta| < hi (JME recipe).
+    phi given: regressed L2Relative = regressed MC L2Relative x standard DATA/MC L2Relative, because the
+    regressed DATA L2Relative is a different MC truth (2025: Winter25) than the copied standard residual uses.
+    """
     x = dict(zip([i.name for i in compound.inputs], vals))
+    if phi is not None:
+        x["JetPhi"] = phi
+    mc = jecname.replace("_DATA", "_MC")
+
+    def ev(name, pt):
+        c = cset[name]
+        return c.evaluate(*[pt if i.name == "JetPt" else x[i.name] for i in c.inputs])
+
     f = np.ones_like(np.asarray(x["JetPt"], dtype=float))
     for lvl in ("L1FastJet", "L2Relative", "L3Absolute", "L2L3Residual"):
-        c = cset[f"{jecname}_{lvl}_{jet_algo}"]
         pt = x["JetPt"] * f
-        if lvl == "L2L3Residual":
-            pt = np.maximum(pt, 30)
-        f = f * c.evaluate(*[pt if i.name == "JetPt" else x[i.name] for i in c.inputs])
+        if lvl == "L2L3Residual" and clip_eta is not None:
+            a = np.abs(x["JetEta"])
+            pt = np.where(
+                (a >= clip_eta[0]) & (a < clip_eta[1]), np.maximum(pt, 30), pt
+            )
+        if lvl == "L2Relative" and phi is not None:
+            f = f * ev(f"{mc}_{lvl}_{jet_algo}", pt)
+            f = (
+                f
+                * ev(f"{jecname}_{lvl}_AK4PFPuppi", pt)
+                / ev(f"{mc}_{lvl}_AK4PFPuppi", pt)
+            )
+        else:
+            f = f * ev(f"{jecname}_{lvl}_{jet_algo}", pt)
     return f
 
 
@@ -839,6 +861,13 @@ def get_JER(
         return ak.ones_like(j.pt)
     else:
         JERsmear_input = get_corr_inputs(j, sf_jersmear)
+        if "Gendr" in j.fields:  # hybrid matching, see JME_shifts "jer_match"
+            gi = [i.name for i in sf_jersmear.inputs].index("GenPt")
+            pt, g = np.asarray(j["pt"]), JERsmear_input[gi]
+            ok = (np.asarray(j["Gendr"]) < 0.2) & (
+                np.abs(pt - g) < 3 * np.asarray(j["JER"]) * pt
+            )
+            JERsmear_input[gi] = np.where(ok, g, -1.0)
         return sf_jersmear.evaluate(*JERsmear_input)
 
 
@@ -853,6 +882,7 @@ def get_MET_corr_keys():
         "muonSubtrDeltaPhi",
         "muonSubtrDeltaEta",
         "Genpt",
+        "Gendr",
         "evt_rho",
         "EventID",
         "run",
@@ -1142,6 +1172,20 @@ def JME_shifts(
                     -1,
                     ak.fill_none(padded_genjet_pt[genjetidx], -1),
                 )
+                # campaign key "jer_match": "hybrid" = JME recipe, the JER scaling only for
+                # dR(jet, gen) < 0.2 and |pT - pT_gen| < 3 sigma_JER pT (cut in get_JER);
+                # "genjetidx" or no key = every Jet.genJetIdx match. Env BTV_JER_MATCH overrides.
+                _jm = os.environ.get(
+                    "BTV_JER_MATCH",
+                    config.get(campaign, {}).get("default", {}).get("jer_match", ""),
+                )
+                if _jm == "hybrid":
+                    _g = ak.pad_none(events.GenJet, 1, axis=1)[genjetidx]
+                    nocorrjet["Gendr"] = ak.where(
+                        invalid_genjetidx,
+                        99.0,
+                        ak.fill_none(events.Jet.delta_r(_g), 99.0),
+                    )
             nocorrjet["evt_rho"] = ak.broadcast_arrays(
                 events.fixedGridRhoFastjetAll, nocorrjet.pt
             )[0]
@@ -1158,6 +1202,10 @@ def JME_shifts(
                 nocorrt1metjet["Genpt"] = ak.broadcast_arrays(
                     -1, events.CorrT1METJet.rawPt
                 )[0]
+                if "Gendr" in nocorrjet.fields:
+                    nocorrt1metjet["Gendr"] = ak.broadcast_arrays(
+                        99.0, events.CorrT1METJet.rawPt
+                    )[0]
             nocorrt1metjet["evt_rho"] = ak.broadcast_arrays(
                 events.fixedGridRhoFastjetAll, events.CorrT1METJet.rawPt
             )[0]
@@ -1244,7 +1292,8 @@ def JME_shifts(
 
             # JES/JEC recipe for 2024 (slide 26)
             # https://indico.cern.ch/event/1602054/timetable/?view=standard_inline_minutes#12-jet-performance-in-run-3
-            # campaign key "jec_clip": "jme" = JME recipe (data L2L3Residual at max(MC-truth pT, 30));
+            # campaign key "jec_clip": "official" = JME 2024 recipe (data L2L3Residual at
+            # max(MC-truth pT, 30) for 2.0 <= |eta| < 2.5); "jme" = the same at all eta;
             # "1" = old mode (raw pT >= 30 for the full chain, data and MC; V6); "0" or no key = none.
             # Env BTV_JEC_CLIP30 overrides the key (tests only).
             _clip = os.environ.get(
@@ -1276,18 +1325,27 @@ def JME_shifts(
                         JEC_input[run_idx] = np.clip(JEC_input[run_idx], lo, hi)
                         JEC_input_t1[run_idx] = np.clip(JEC_input_t1[run_idx], lo, hi)
 
-            # jec_clip "jme": JME recipe, only the data residual at max(MC-truth-corrected pT, 30)
-            if _clip == "jme" and isRealData:
-                _jev = lambda v: jec_jme_clip(
-                    correct_map["JME"], jecname, jet_algo, JECcorr, v
+            # jec_clip "jme"/"official": only the data residual at max(MC-truth-corrected pT, 30).
+            # JME_l2cons (regressed jets): consistent data L2Relative, see jec_jme_clip.
+            _ceta = {"jme": (0.0, np.inf), "official": (2.0, 2.5)}.get(_clip)
+            _l2cons = correct_map.get("JME_l2cons", False)
+            if isRealData and (_ceta is not None or _l2cons):
+                _jev = lambda v, phi: jec_jme_clip(
+                    correct_map["JME"],
+                    jecname,
+                    jet_algo,
+                    JECcorr,
+                    v,
+                    _ceta,
+                    np.asarray(phi) if _l2cons else None,
                 )
             else:
-                _jev = lambda v: JECcorr.evaluate(*v)
-            JECflatCorrFactor = _jev(JEC_input)
+                _jev = lambda v, phi: JECcorr.evaluate(*v)
+            JECflatCorrFactor = _jev(JEC_input, j["phi"])
             j["pt_JECnom"] = j["pt"] * JECflatCorrFactor
             j["mass_JECnom"] = j["mass"] * JECflatCorrFactor
 
-            JECflatCorrFactor_t1 = _jev(JEC_input_t1)
+            JECflatCorrFactor_t1 = _jev(JEC_input_t1, t1j["phi"])
             t1j["pt_JECnom"] = t1j["pt"] * JECflatCorrFactor_t1
 
             ## Compound L1L2L3Res at muon-subtracted raw pT (for Type-1 MET)
@@ -1321,7 +1379,9 @@ def JME_shifts(
                         JEC_input_t1_nomu[run_idx] = np.clip(
                             JEC_input_t1_nomu[run_idx], lo, hi
                         )
-            t1j["pt_noMu_JEC"] = t1j["pt_noMuRaw"] * _jev(JEC_input_t1_nomu)
+            t1j["pt_noMu_JEC"] = t1j["pt_noMuRaw"] * _jev(
+                JEC_input_t1_nomu, t1j["phi_noMuRaw"]
+            )
 
             if isRealData:
                 ## Only JEC/JES applied to data, no JER
