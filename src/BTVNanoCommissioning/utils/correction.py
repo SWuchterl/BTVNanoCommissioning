@@ -1561,7 +1561,7 @@ def JME_shifts(
 
                         ## loop over JES/JEC uncertainties
                         if jes_sources_id in jes_sources.keys():
-                            for jes_syst in jes_sources[jes_sources_id]:
+                            for jes_syst in sorted(jes_sources[jes_sources_id]):
                                 jesuncmap = correct_map["JME"][
                                     f"{jecname}_{jes_syst}_{jet_algo}"
                                 ]
@@ -1697,7 +1697,7 @@ def JME_shifts(
                         }
                     )
                     if jes_sources_id in jes_sources.keys():
-                        for jes_syst in jes_sources[jes_sources_id]:
+                        for jes_syst in sorted(jes_sources[jes_sources_id]):
                             jets[f"JES_{jes_syst}"] = ak.zip(
                                 {
                                     "up": unc_jets[f"JES_{jes_syst}up"],
@@ -1783,7 +1783,7 @@ def JME_shifts(
                             ),
                         ]
             if jes_sources_id in jes_sources.keys():
-                for jes_syst in jes_sources[jes_sources_id]:
+                for jes_syst in sorted(jes_sources[jes_sources_id]):
                     if f"JES_{jes_syst}" in jets.fields:
                         shifts += [
                             (
@@ -3304,6 +3304,8 @@ def pdf_hessian_ratios(pdf_weights):
     the set is not a known Hessian set. Stored in the trees only (pdfHessian)."""
     if pdf_weights is None or _pdf_set(pdf_weights) is None:
         return None
+    if len(pdf_weights) == 0:  # pass with no events: to_numpy gives shape (0, 0)
+        return np.ones((0, 100))
     w = ak.to_numpy(pdf_weights).astype(np.float64)
     ref = np.where(w[:, 0] != 0, w[:, 0], 1.0)
     return _cap_lhe_ratio(w[:, 1:101] / ref[:, None])
